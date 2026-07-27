@@ -84,18 +84,42 @@ temp/
 *.zip
 *.7z
 
-# Docking is data/output by default. The maintained source exception must remain
-# after scheduler, backup, temporary, and artifact rules.
+# Docking is data/output by default.
 /docking/*
 
-# This exception intentionally comes last so every file under the maintained
-# docking source tree remains trackable, including scripts with log-like names.
+# Re-enter maintained source directories.
 !/docking/scripts/
-!/docking/scripts/**
+!/docking/scripts/**/
+
+# Track reusable source and configuration files.
+!/docking/scripts/**/*.py
+!/docking/scripts/**/*.sh
+!/docking/scripts/**/*.pbs
+!/docking/scripts/**/*.md
+!/docking/scripts/**/*.txt
+!/docking/scripts/**/*.json
+!/docking/scripts/**/*.yaml
+!/docking/scripts/**/*.yml
+!/docking/scripts/**/*.toml
+
+# Re-exclude generated material inside source directories.
+**/__pycache__/
+**/*.py[cod]
+**/*.o[0-9]*
+**/*.e[0-9]*
+**/*.log
+**/*.out
+**/*.err
+**/*.bak
+**/*.bak_*
+**/*.backup
+**/*.before_*
+**/*.autobak_*
+**/*.pre_*
+**/*.smoke_log
 
 # Root-level accidental, generated, and convenience-link artifacts
 /.tmp.pdbqt
-/ed -n 1,10p 
 /priority0_partial3_l40s_latest
 /priority0_partial3_rtx6000_latest
 /rtx6000_smoke_latest
