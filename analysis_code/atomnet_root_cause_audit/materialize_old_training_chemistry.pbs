@@ -1,0 +1,292 @@
+#!/bin/bash
+#PBS -N old_train_chem
+#PBS -l select=1:ncpus=4:mem=64gb
+#PBS -l walltime=04:00:00
+
+set -Eeuo pipefail
+
+if [[ -z "${PBS_JOBID:-}" ]]; then
+  echo "ERROR: this script must run inside a PBS allocation" >&2
+  exit 2
+fi
+
+REPO=/rds/general/user/mm3222/home/AtomNet
+CODE_DIR="$REPO/analysis_code/atomnet_root_cause_audit"
+SCRIPT="$CODE_DIR/materialize_old_training_chemistry.py"
+VALIDATOR_SCRIPT="$SCRIPT"
+CONTRACTS="$CODE_DIR/training_chemistry_contracts.py"
+PBS_SCRIPT="$CODE_DIR/materialize_old_training_chemistry.pbs"
+SUBMIT_WRAPPER="$CODE_DIR/submit_materialize_old_training_chemistry.sh"
+PYTHON=/rds/general/user/mm3222/home/.venvs/atomnet_audit_py3108_rdkit2026_3_4/bin/python
+RUN_BASE=/rds/general/ephemeral/user/mm3222/ephemeral/AtomNet
+
+SAMPLE_INDEX=/rds/general/user/mm3222/home/AtomNet/docking/reports/e1_descriptor_audit_20260430_123802/repair_minus49_full_train_sample_index/formal_train_minus_active49_652364.full_sample_index.parquet
+OLD_MEMMAP_ROOT=/rds/general/ephemeral/user/mm3222/ephemeral/AtomNet/docking/reports/final_all_scaffoldsafe_active_e1_memmap_20260624/old652364_rebuild_e1_memmap_20260628/memmap/old652364_uint8_memmap
+ROW_META="$OLD_MEMMAP_ROOT/row_meta.parquet"
+META_JSON="$OLD_MEMMAP_ROOT/meta.json"
+EXPECTED_SAMPLE_SHA256=15af8f5abf223b0e01825c484774c0f6610c2c533378b2a9800f3a877fc40e44
+
+TEST_MODE="${OLD_CHEMISTRY_TEST_MODE:-0}"
+if [[ "$TEST_MODE" == 1 ]]; then
+  TEST_ROOT="${OLD_CHEMISTRY_TEST_ROOT:?test root is required}"
+  if [[ "$PBS_JOBID" != TEST.* ]]; then
+    echo "ERROR: test mode requires a TEST.* PBS_JOBID" >&2
+    exit 2
+  fi
+  REPO="${OLD_CHEMISTRY_TEST_REPO:?test repository is required}"
+  SCRIPT="${OLD_CHEMISTRY_TEST_SCRIPT:?test materializer is required}"
+  VALIDATOR_SCRIPT="${OLD_CHEMISTRY_TEST_VALIDATOR_SCRIPT:?test validator is required}"
+  PYTHON="${OLD_CHEMISTRY_TEST_PYTHON:?test Python is required}"
+  SAMPLE_INDEX="${OLD_CHEMISTRY_TEST_SAMPLE_INDEX:?test sample index is required}"
+  ROW_META="${OLD_CHEMISTRY_TEST_ROW_META:?test row metadata is required}"
+  META_JSON="${OLD_CHEMISTRY_TEST_META_JSON:?test meta.json is required}"
+  RUN_BASE="${OLD_CHEMISTRY_TEST_RUN_BASE:?test run base is required}"
+  STAMP="${OLD_CHEMISTRY_TEST_STAMP:?test timestamp is required}"
+  if [[ -L "$TEST_ROOT" || ! -d "$TEST_ROOT" ]]; then
+    echo "ERROR: test root must be a real directory, not a symlink" >&2
+    exit 2
+  fi
+  TEST_ROOT_CANONICAL="$(realpath -e "$TEST_ROOT")"
+  for test_path in "$REPO" "$SCRIPT" "$VALIDATOR_SCRIPT" "$PYTHON" "$SAMPLE_INDEX" "$ROW_META" "$META_JSON" "$RUN_BASE"; do
+    if [[ -L "$test_path" || ! -e "$test_path" ]]; then
+      echo "ERROR: injected test path is missing or a symlink: $test_path" >&2
+      exit 2
+    fi
+    test_path_canonical="$(realpath -e "$test_path")"
+    test_path_lexical="$(realpath -m "$test_path")"
+    if [[ "$test_path_canonical" != "$test_path_lexical" ]]; then
+      echo "ERROR: injected test path traverses a symlink: $test_path" >&2
+      exit 2
+    fi
+    case "$test_path_canonical/" in
+      "$TEST_ROOT_CANONICAL"/*) ;;
+      *)
+        echo "ERROR: test path escapes test root: $test_path" >&2
+        exit 2
+        ;;
+    esac
+  done
+elif [[ "$TEST_MODE" != 0 ]]; then
+  echo "ERROR: invalid OLD_CHEMISTRY_TEST_MODE" >&2
+  exit 2
+fi
+
+PBS_JOBID_SANITIZED="${PBS_JOBID//[^[:alnum:]_.-]/_}"
+if [[ "$TEST_MODE" == 0 ]]; then
+  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+fi
+RUN_ROOT="$RUN_BASE/old_training_chemistry_${STAMP}_${PBS_JOBID_SANITIZED}"
+ARTIFACT_DIR="$RUN_ROOT/artifacts"
+
+if [[ -e "$RUN_ROOT" ]]; then
+  echo "ERROR: refusing existing run root: $RUN_ROOT" >&2
+  exit 2
+fi
+mkdir -p "$RUN_ROOT"
+
+STAGE=initialization
+SCIENTIFIC_COMMAND_STATUS=NOT_STARTED
+COMPLETION_VALIDATED=0
+STATUS_WRITTEN=0
+FAILING_LINE=0
+
+write_wrapper_status() {
+  local exit_code="$1"
+  local status=FAIL
+  if [[ "$exit_code" -eq 0 && "$COMPLETION_VALIDATED" -eq 1 ]]; then
+    status=PASS
+  fi
+  local temporary="$RUN_ROOT/.wrapper_status.json.tmp.$$"
+  printf '{\n' > "$temporary"
+  printf '  "completion_validated": %s,\n' "$([[ "$COMPLETION_VALIDATED" -eq 1 ]] && echo true || echo false)" >> "$temporary"
+  printf '  "downstream_scientific_command_status": "%s",\n' "$SCIENTIFIC_COMMAND_STATUS" >> "$temporary"
+  printf '  "exit_code": %s,\n' "$exit_code" >> "$temporary"
+  printf '  "failing_line": %s,\n' "$FAILING_LINE" >> "$temporary"
+  printf '  "failing_stage": "%s",\n' "$STAGE" >> "$temporary"
+  printf '  "hostname": "%s",\n' "$(hostname)" >> "$temporary"
+  printf '  "pbs_job_id": "%s",\n' "$PBS_JOBID_SANITIZED" >> "$temporary"
+  printf '  "run_root": "%s",\n' "$RUN_ROOT" >> "$temporary"
+  printf '  "status": "%s"\n' "$status" >> "$temporary"
+  printf '}\n' >> "$temporary"
+  mv "$temporary" "$RUN_ROOT/wrapper_status.json"
+  STATUS_WRITTEN=1
+}
+
+on_err() {
+  FAILING_LINE="${BASH_LINENO[0]:-$LINENO}"
+}
+
+on_exit() {
+  local exit_code=$?
+  trap - EXIT ERR
+  if [[ "$STATUS_WRITTEN" -eq 0 ]]; then
+    write_wrapper_status "$exit_code" || true
+  fi
+  exit "$exit_code"
+}
+trap on_err ERR
+trap on_exit EXIT
+
+# Keep command stdout/stderr in the immutable job-specific run directory.
+# The submit wrapper independently sends both scheduler streams to Ephemeral.
+exec > >(tee -a "$RUN_ROOT/stdout.log") \
+     2> >(tee -a "$RUN_ROOT/stderr.log" >&2)
+
+echo "===== OLD TRAINING CHEMISTRY MATERIALIZATION ====="
+echo "started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "hostname=$(hostname)"
+echo "PBS_JOBID=$PBS_JOBID"
+echo "PBS_O_WORKDIR=${PBS_O_WORKDIR:-}"
+echo "RUN_ROOT=$RUN_ROOT"
+echo "ARTIFACT_DIR=$ARTIFACT_DIR"
+
+STAGE=input_validation
+for path in "$SCRIPT" "$VALIDATOR_SCRIPT" "$CONTRACTS" "$PBS_SCRIPT" "$SUBMIT_WRAPPER" "$SAMPLE_INDEX" "$ROW_META" "$META_JSON" "$PYTHON"; do
+  if [[ ! -f "$path" ]]; then
+    echo "ERROR: required file missing: $path" >&2
+    exit 2
+  fi
+done
+if [[ ! -x "$PYTHON" ]]; then
+  echo "ERROR: Python is not executable: $PYTHON" >&2
+  exit 2
+fi
+if [[ -e "$ARTIFACT_DIR" ]]; then
+  echo "ERROR: artifact output path already exists: $ARTIFACT_DIR" >&2
+  exit 2
+fi
+
+STAGE=source_validation
+cd "$REPO"
+TASK_FILES=(
+  analysis_code/atomnet_root_cause_audit/materialize_old_training_chemistry.pbs
+  analysis_code/atomnet_root_cause_audit/materialize_old_training_chemistry.py
+  analysis_code/atomnet_root_cause_audit/training_chemistry_contracts.py
+  analysis_code/atomnet_root_cause_audit/submit_materialize_old_training_chemistry.sh
+)
+if [[ "$TEST_MODE" == 0 ]]; then
+  for task_file in "${TASK_FILES[@]}"; do
+    if ! git ls-files --error-unmatch "$task_file" >/dev/null 2>&1; then
+      echo "ERROR: task file is not committed: $task_file" >&2
+      exit 2
+    fi
+    if ! git diff --quiet HEAD -- "$task_file"; then
+      echo "ERROR: task file differs from committed HEAD: $task_file" >&2
+      exit 2
+    fi
+  done
+  git rev-parse HEAD > "$RUN_ROOT/source_commit.txt"
+  git status --short > "$RUN_ROOT/git_status.txt" || true
+else
+  printf 'SYNTHETIC_TEST_ONLY\n' > "$RUN_ROOT/source_commit.txt"
+  printf 'SYNTHETIC_TEST_ONLY\n' > "$RUN_ROOT/git_status.txt"
+fi
+sha256sum "$PBS_SCRIPT" "$SCRIPT" "$CONTRACTS" "$SUBMIT_WRAPPER" > "$RUN_ROOT/source_sha256.txt"
+
+# The venv was built against Imperial's Python/3.10.8 EasyBuild runtime.
+STAGE=module_loading
+if [[ "$TEST_MODE" == 0 ]]; then
+  set +u
+  if ! type module >/dev/null 2>&1; then
+    echo "ERROR: Imperial module command is unavailable" >&2
+    exit 2
+  fi
+  module purge
+  module load tools/prod
+  module load Python/3.10.8-GCCcore-12.2.0
+  set -u
+fi
+
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+
+STAGE=environment_capture
+{
+  echo "hostname=$(hostname)"
+  echo "PBS_JOBID=$PBS_JOBID"
+  echo "PBS_NCPUS=${NCPUS:-}"
+  echo "TMPDIR=${TMPDIR:-}"
+  echo "python=$PYTHON"
+  "$PYTHON" -V
+  "$PYTHON" - <<'PY'
+import json
+import platform
+import sys
+from rdkit import rdBase
+import pandas
+import pyarrow
+
+print(json.dumps({
+    "python": sys.version,
+    "python_executable": sys.executable,
+    "platform": platform.platform(),
+    "rdkit_version": rdBase.rdkitVersion,
+    "pandas_version": pandas.__version__,
+    "pyarrow_version": pyarrow.__version__,
+}, indent=2, sort_keys=True))
+PY
+  if [[ "$TEST_MODE" == 0 ]]; then
+    echo "===== MODULES ====="
+    module list 2>&1 || true
+  fi
+} > "$RUN_ROOT/runtime_environment.txt"
+
+COMMAND=(
+  "$PYTHON"
+  "$SCRIPT"
+  --sample-index "$SAMPLE_INDEX"
+  --row-meta "$ROW_META"
+  --meta-json "$META_JSON"
+  --out "$ARTIFACT_DIR"
+  --expected-sample-sha256 "$EXPECTED_SAMPLE_SHA256"
+)
+{
+  printf '%q ' "${COMMAND[@]}"
+  printf '\n'
+} > "$RUN_ROOT/command.txt"
+
+STAGE=materialization
+START_EPOCH="$(date +%s)"
+SCIENTIFIC_COMMAND_STATUS=RUNNING
+set +e
+/usr/bin/time -v -o "$RUN_ROOT/time_verbose.txt" "${COMMAND[@]}"
+SCIENTIFIC_RC=$?
+set -e
+END_EPOCH="$(date +%s)"
+WALL_SECONDS=$((END_EPOCH - START_EPOCH))
+printf '%s\n' "$SCIENTIFIC_RC" > "$RUN_ROOT/exit_code.txt"
+printf '%s\n' "$WALL_SECONDS" > "$RUN_ROOT/wall_time_seconds.txt"
+if [[ "$SCIENTIFIC_RC" -ne 0 ]]; then
+  SCIENTIFIC_COMMAND_STATUS=FAIL
+  exit "$SCIENTIFIC_RC"
+fi
+SCIENTIFIC_COMMAND_STATUS=PASS
+
+STAGE=completion_validation
+"$PYTHON" - "$VALIDATOR_SCRIPT" "$ARTIFACT_DIR" <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+
+script = Path(sys.argv[1])
+sys.path.insert(0, str(script.parent))
+spec = importlib.util.spec_from_file_location("old_chemistry_materializer", script)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"cannot import materializer: {script}")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.validate_completion_contract(Path(sys.argv[2]))
+PY
+COMPLETION_VALIDATED=1
+STAGE=complete
+write_wrapper_status 0
+
+echo "finished_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "exit_code=0"
+echo "wall_time_seconds=$WALL_SECONDS"
+echo "RUN_ROOT=$RUN_ROOT"
+echo "ARTIFACT_DIR=$ARTIFACT_DIR"
+exit 0
