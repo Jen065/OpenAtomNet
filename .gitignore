@@ -1,0 +1,101 @@
+# Editor and operating-system metadata
+.DS_Store
+Thumbs.db
+*~
+*.bak
+*.backup
+*.orig
+*.rej
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+venv/
+env/
+
+# Agent state and local job definitions
+/.agents/
+/.codex/
+/jobs/
+
+# Local secrets and machine-specific configuration
+.env
+.env.*
+!.env.example
+
+# Scheduler and runtime logs
+logs/
+job_logs/
+*.log
+*.o[0-9]*
+*.e[0-9]*
+*.out
+*.err
+
+# Temporary files, discovery output, and staging directories
+/_tmp_*/
+tmp/
+temp/
+*.tmp
+*.temp
+
+# Downloaded or generated datasets
+/zinc/
+/chembl/
+/decoys_output/
+/eval_bundles/
+
+# Generated analyses, QC products, and experiment runs
+/analysis/
+/qc/
+/priority0_partial3_selected50_l40s_*/
+/priority0_partial3_selected50_rtx6000_*/
+
+# Generated or third-party tool payload
+/tools/smina_static_test/
+
+# Checkpoints, numerical arrays, columnar data, databases, and archives
+*.ckpt
+*.pt
+*.pth
+*.npy
+*.npz
+*.memmap
+*.parquet
+*.db
+*.sqlite
+*.sqlite3
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+
+# Docking is data/output by default. The maintained source exception must remain
+# after scheduler, backup, temporary, and artifact rules.
+/docking/*
+
+# This exception intentionally comes last so every file under the maintained
+# docking source tree remains trackable, including scripts with log-like names.
+!/docking/scripts/
+!/docking/scripts/**
+
+# Root-level accidental, generated, and convenience-link artifacts
+/.tmp.pdbqt
+/ed -n 1,10p 
+/priority0_partial3_l40s_latest
+/priority0_partial3_rtx6000_latest
+/rtx6000_smoke_latest
