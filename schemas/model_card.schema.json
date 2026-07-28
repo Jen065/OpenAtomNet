@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/atomnet/schemas/model_card.schema.json",
+  "title": "AtomNet model card",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["model_id", "model_variant", "epoch", "checkpoint_available", "score_status"],
+  "properties": {
+    "model_id": {"type": "string", "pattern": "^model_[0-9a-f]{64}$"},
+    "model_variant": {"type": "string"},
+    "epoch": {"type": "integer", "minimum": 0},
+    "checkpoint_available": {"type": "boolean"},
+    "score_status": {
+      "enum": ["verified_release_score", "sensitivity_only", "historical_only", "unavailable", "rejected_legacy_score"]
+    },
+    "selection_dataset": {"type": "string"},
+    "selection_metric": {"type": "string"},
+    "checkpoint_path": {
+      "type": "string",
+      "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\\\)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//).+$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"score_status": {"const": "verified_release_score"}}},
+      "then": {"properties": {"checkpoint_available": {"const": true}}}
+    }
+  ]
+}

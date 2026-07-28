@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/atomnet/schemas/dataset_metadata.schema.json",
+  "title": "AtomNet dataset metadata",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["specification_version", "dataset_id", "description", "row_count", "label_counts"],
+  "properties": {
+    "specification_version": {"const": "1.0"},
+    "dataset_id": {"type": "string", "minLength": 1},
+    "description": {"type": "string", "minLength": 1},
+    "row_count": {"type": "integer", "minimum": 0},
+    "label_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["positive", "negative"],
+      "properties": {
+        "positive": {"type": "integer", "minimum": 0},
+        "negative": {"type": "integer", "minimum": 0}
+      }
+    },
+    "target_count": {"type": "integer", "minimum": 0},
+    "is_held_out_test": {"type": "boolean"},
+    "selection_scope": {"type": "string", "minLength": 1},
+    "is_post_hoc_diagnostic": {"type": "boolean"},
+    "is_unbiased_external_benchmark": {"type": "boolean"}
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {"dataset_id": {"const": "fixed_selected50"}},
+        "required": ["dataset_id"]
+      },
+      "then": {
+        "required": ["target_count", "is_post_hoc_diagnostic", "is_unbiased_external_benchmark"],
+        "properties": {
+          "row_count": {"const": 90968},
+          "label_counts": {
+            "properties": {
+              "positive": {"const": 2700},
+              "negative": {"const": 88268}
+            }
+          },
+          "target_count": {"const": 50},
+          "is_post_hoc_diagnostic": {"const": true},
+          "is_unbiased_external_benchmark": {"const": false}
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {"dataset_id": {"const": "old_training"}},
+        "required": ["dataset_id"]
+      },
+      "then": {
+        "properties": {
+          "row_count": {"const": 652364},
+          "label_counts": {
+            "properties": {
+              "positive": {"const": 21044},
+              "negative": {"const": 631320}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {"dataset_id": {"const": "active_inactive_expanded"}},
+        "required": ["dataset_id"]
+      },
+      "then": {
+        "properties": {
+          "row_count": {"const": 1004804},
+          "label_counts": {
+            "properties": {
+              "positive": {"const": 192335},
+              "negative": {"const": 812469}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

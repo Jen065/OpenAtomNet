@@ -1,0 +1,1 @@
+synthetic PMD pose placeholder; not molecular data

@@ -1,0 +1,12 @@
+{
+  "specification_version": "1.0",
+  "dataset_id": "dataset_edc5f104ccf3c43b93a7f2c730fdb5abb3c0ab2bd1c4f38e145ee0f05771a289",
+  "description": "Wholly synthetic two-row validation fixture",
+  "row_count": 2,
+  "label_counts": {
+    "positive": 1,
+    "negative": 1
+  },
+  "is_held_out_test": false,
+  "selection_scope": "synthetic validation only"
+}

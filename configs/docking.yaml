@@ -1,0 +1,7 @@
+{
+  "version": "1.0",
+  "engine": "smina",
+  "score_semantics": "computational_hypothesis",
+  "output_format": "pdbqt",
+  "overwrite": false
+}

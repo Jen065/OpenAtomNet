@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/atomnet/schemas/completeness_report.schema.json",
+  "title": "AtomNet completeness report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rows_examined", "rows_dropped", "missing_count", "missing", "complete"],
+  "properties": {
+    "rows_examined": {"type": "integer", "minimum": 0},
+    "rows_dropped": {"const": 0},
+    "missing_count": {"type": "integer", "minimum": 0},
+    "missing": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["release_row_id", "field", "path"],
+        "properties": {
+          "release_row_id": {"type": "string"},
+          "field": {"type": "string"},
+          "path": {"type": "string"}
+        }
+      }
+    },
+    "complete": {"type": "boolean"}
+  }
+}

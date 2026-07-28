@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/atomnet/schemas/row_manifest.schema.json",
+  "title": "AtomNet row manifest record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["release_row_id", "dataset_id", "source_block", "source_row_id", "pair_id", "compound_id", "target_id", "gp", "activity_label", "negative_source", "pose_policy", "pose_qc_status", "voxelisation_qc_status"],
+  "properties": {
+    "release_row_id": {"type": "string", "pattern": "^row_[0-9a-f]{64}$"},
+    "dataset_id": {"type": "string", "minLength": 1},
+    "source_block": {"type": "string", "minLength": 1},
+    "source_row_id": {
+      "anyOf": [
+        {"type": "string", "minLength": 1},
+        {"type": "integer"}
+      ]
+    },
+    "pair_id": {"type": "string", "minLength": 1},
+    "compound_id": {"type": "string", "minLength": 1},
+    "target_id": {"type": "string", "minLength": 1},
+    "gp": {"type": "string", "minLength": 1},
+    "activity_label": {"type": "integer", "enum": [0, 1]},
+    "negative_source": {"type": "string", "enum": ["not_applicable_active", "pmd", "measured_inactive", "unknown_negative_source"]},
+    "pose_policy": {"type": "string", "enum": ["all_models_occupancy_union", "top1_only", "single_effective_model", "unknown"]},
+    "pose_qc_status": {"type": "string", "enum": ["pass", "fail", "unresolved", "not_applicable"]},
+    "voxelisation_qc_status": {"type": "string", "enum": ["pass", "fail", "unresolved", "not_applicable"]},
+    "receptor_path": {"anyOf": [{"$ref": "#/$defs/releasePath"}, {"type": "null"}]},
+    "ligand_path": {"anyOf": [{"$ref": "#/$defs/releasePath"}, {"type": "null"}]},
+    "docked_pose_path": {"anyOf": [{"$ref": "#/$defs/releasePath"}, {"type": "null"}]},
+    "voxel_path": {"anyOf": [{"$ref": "#/$defs/releasePath"}, {"type": "null"}]}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"activity_label": {"const": 1}}, "required": ["activity_label"]},
+      "then": {"properties": {"negative_source": {"const": "not_applicable_active"}}},
+      "else": {"properties": {"negative_source": {"enum": ["pmd", "measured_inactive", "unknown_negative_source"]}}}
+    }
+  ],
+  "$defs": {
+    "releasePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\\\)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//).+$"
+    }
+  }
+}

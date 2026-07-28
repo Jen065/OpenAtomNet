@@ -1,0 +1,9 @@
+{
+  "version": "1.0",
+  "channels": 36,
+  "occupancy": "binary",
+  "input_records": ["ATOM", "HETATM"],
+  "model_aware_separation": false,
+  "default_pose_policy": "all_models_occupancy_union",
+  "full_voxel_arrays_required": false
+}

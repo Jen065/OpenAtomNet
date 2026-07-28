@@ -1,0 +1,13 @@
+{
+  "cff-version": "1.2.0",
+  "message": "If you use the AtomNet public-release contracts, please cite this repository.",
+  "title": "AtomNet Public Release Specification",
+  "type": "software",
+  "version": "1.0.0",
+  "date-released": "2026-07-28",
+  "authors": [
+    {"name": "AtomNet contributors"}
+  ],
+  "repository-code": "https://github.com/atomnet/atomnet",
+  "license": "NOASSERTION"
+}

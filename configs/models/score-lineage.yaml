@@ -1,0 +1,41 @@
+{
+  "active_only_epoch7_deep": {
+    "epoch": 7,
+    "score_status": "verified_release_score",
+    "mean_auc": 0.642432271756,
+    "mean_adjusted_logauc": 0.122907484775
+  },
+  "active_inactive_epoch5_small": {
+    "epoch": 5,
+    "score_status": "verified_release_score",
+    "mean_auc": 0.657286973286,
+    "mean_adjusted_logauc": 0.143765336516,
+    "selection_note": "Designated all-row checkpoint; not the validation-best checkpoint."
+  },
+  "active_inactive_epoch2_valbest_small": {
+    "epoch": 2,
+    "score_status": "sensitivity_only",
+    "mean_auc": 0.634548674183,
+    "mean_adjusted_logauc": 0.131236801702,
+    "selection_metric": "maximum internal validation AUC",
+    "selection_metric_value": 0.948929
+  },
+  "old_epoch17_small": {
+    "epoch": 17,
+    "score_status": "historical_only",
+    "mean_auc": 0.7711,
+    "mean_adjusted_logauc": 0.3798,
+    "checkpoint_sha256": null,
+    "prediction_sha256": null,
+    "reproducibility_note": "Exact original checkpoint unavailable; not fully reproducible."
+  },
+  "historical_active_only_0_490": {
+    "score_status": "rejected_legacy_score",
+    "mean_auc": 0.490,
+    "verification_policy": "Must never be accepted as a verified release score."
+  },
+  "selected50_manifest_pred_prob": {
+    "score_status": "rejected_legacy_score",
+    "verification_policy": "Must not be accepted as a verified release score."
+  }
+}
