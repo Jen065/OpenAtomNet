@@ -27,11 +27,25 @@ STABLE_QUERY_ID_POLICY = (
     'selected50_active::<full lowercase SHA256 of gp + "\\t" + canonical_smiles>'
 )
 MANIFEST_RECOVERY_RECONCILIATION_POLICY = (
-    "normalize manifest/recovery compound IDs; reject disagreements; canonicalize "
-    "both chemistries with RDKit canonical isomeric SMILES; reject chemistry "
-    "disagreements; use manifest chemistry when valid, otherwise require RECOVERED "
-    "chemistry; preserve UNRESOLVED rows as exclusions"
+    "normalize whitespace; canonicalize each populated manifest smiles field "
+    "independently with RDKit canonical isomeric SMILES; require agreement when "
+    "both are populated; require accepted recovery exactly for rows where both "
+    "manifest fields are empty; preserve UNRESOLVED rows as exclusions"
 )
+PRODUCTION_COUNTS = {
+    "manifest_both_present": 2481,
+    "manifest_smiles_only": 203,
+    "manifest_canonical_only": 0,
+    "manifest_both_missing": 16,
+    "manifest_agreement_resolved": 2481,
+    "manifest_smiles_canonicalized": 203,
+    "accepted_recovered": 7,
+    "accepted_unresolved": 9,
+    "original_positive_rows": 2700,
+    "eligible_positive_rows": 2691,
+    "excluded_positive_rows": 9,
+    "unique_eligible_queries": 2691,
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -90,15 +104,58 @@ def canonical_smiles(value: str, source: str) -> str:
     return value
 
 
-def _optional_canonical_smiles(value: str, source: str) -> str | None:
-    try:
-        return canonicalize_smiles(value, source)
-    except ValueError:
-        return None
+def reconcile_manifest_chemistry(
+    row_id: str, manifest_smiles: str, manifest_canonical_smiles: str
+) -> tuple[str | None, str | None]:
+    raw = clean(manifest_smiles)
+    canonical_raw = clean(manifest_canonical_smiles)
+    raw_canonical = None
+    canonical_canonical = None
+    if raw:
+        try:
+            raw_canonical = canonicalize_smiles(
+                raw, f"selected50_row_idx={row_id} manifest smiles"
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"INVALID_MANIFEST_SMILES: selected50_row_idx={row_id}"
+            ) from exc
+    if canonical_raw:
+        try:
+            canonical_canonical = canonicalize_smiles(
+                canonical_raw,
+                f"selected50_row_idx={row_id} manifest canonical_smiles",
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"INVALID_MANIFEST_CANONICAL_SMILES: selected50_row_idx={row_id}"
+            ) from exc
+    if raw_canonical is not None and canonical_canonical is not None:
+        if raw_canonical != canonical_canonical:
+            raise ValueError(
+                "CONFLICTING_MANIFEST_SMILES_AND_CANONICAL_SMILES: "
+                f"selected50_row_idx={row_id}"
+            )
+        return raw_canonical, "manifest_smiles_and_canonical_agree"
+    if canonical_canonical is not None:
+        return canonical_canonical, "manifest_canonical_smiles"
+    if raw_canonical is not None:
+        return raw_canonical, "manifest_smiles_canonicalized"
+    return None, None
 
 
 def _run_test_hook(event: str, staging: Path, output_root: Path) -> None:
     """Private no-op hook patched only by focused unit tests."""
+
+
+def validate_production_counts(category_counts: dict[str, int]) -> None:
+    mismatches = {
+        name: {"expected": expected, "observed": category_counts.get(name, 0)}
+        for name, expected in PRODUCTION_COUNTS.items()
+        if category_counts.get(name, 0) != expected
+    }
+    if mismatches:
+        raise ValueError(f"production category-count mismatch: {mismatches}")
 
 
 def load_gps(path: Path) -> tuple[list[str], str]:
@@ -145,7 +202,10 @@ def build_queries(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     manifest_path, manifest_hash = _manifest_from_evidence(evidence_root)
     manifest_columns, manifest = read_tsv(manifest_path)
-    required_manifest = ("selected50_row_idx", "gp", "label", "canonical_smiles", "compound_chembl_id")
+    required_manifest = (
+        "selected50_row_idx", "gp", "label", "smiles", "canonical_smiles",
+        "compound_chembl_id",
+    )
     require_columns(manifest_columns, required_manifest, str(manifest_path))
     positive = [row for row in manifest if clean(row["label"]) in ("1", "1.0")]
     if len(positive) != expected_original:
@@ -185,25 +245,59 @@ def build_queries(
     for row in recovery_prov_rows:
         evidence_by_row[clean(row["selected50_row_idx"])].append(clean(row["evidence_identity"]))
 
+    manifest_categories = Counter()
+    reconciled: dict[str, tuple[str | None, str | None]] = {}
+    for row in positive:
+        row_id = clean(row["selected50_row_idx"])
+        raw = clean(row["smiles"])
+        canonical_raw = clean(row["canonical_smiles"])
+        category = (
+            "manifest_both_present" if raw and canonical_raw
+            else "manifest_smiles_only" if raw
+            else "manifest_canonical_only" if canonical_raw
+            else "manifest_both_missing"
+        )
+        manifest_categories[category] += 1
+        reconciled[row_id] = reconcile_manifest_chemistry(row_id, raw, canonical_raw)
+
+    recovery_required = {
+        row_id for row_id, (smiles, _) in reconciled.items() if smiles is None
+    }
+    recovery_ids = set(recovery)
+    unexpected_recovery = sorted(recovery_ids - recovery_required)
+    missing_recovery = sorted(recovery_required - recovery_ids)
+    if unexpected_recovery or missing_recovery:
+        message = (
+            "accepted recovery ID-set mismatch: "
+            f"unexpected recovery IDs={unexpected_recovery}; "
+            f"missing recovery IDs={missing_recovery}"
+        )
+        if missing_recovery:
+            message += "; MISSING_ACCEPTED_RECOVERY_FOR_STRUCTURELESS_POSITIVE"
+        raise ValueError(message)
+
     frozen_set = set(frozen_gps)
     eligible_rows: list[dict[str, Any]] = []
     exclusions: list[dict[str, Any]] = []
     per_gp_original = Counter()
+    resolution_categories = Counter()
     for row in positive:
         row_id, gp = clean(row["selected50_row_idx"]), clean(row["gp"])
         if gp not in frozen_set:
             raise ValueError(f"unexpected query GP {gp!r} at selected50_row_idx={row_id}")
         per_gp_original[gp] += 1
         rec = recovery.get(row_id)
-        manifest_raw = clean(row["canonical_smiles"])
-        manifest_smiles = _optional_canonical_smiles(
-            manifest_raw, f"selected50_row_idx={row_id} manifest"
+        manifest_raw = clean(row["smiles"])
+        manifest_canonical_raw = clean(row["canonical_smiles"])
+        smiles, resolution_method = reconciled[row_id]
+        recovery_status = "NOT_REQUIRED"
+        evidence = json.dumps(
+            sorted(evidence_by_row.get(row_id, [])), separators=(",", ":")
         )
-        status, reason, source = "ACCEPTED_MANIFEST", "", "frozen_selected50_manifest"
         if rec is not None:
             if clean(rec["gp"]) != gp or clean(rec["label"]) not in ("1", "1.0"):
                 raise ValueError(f"recovery row identity/label mismatch for selected50_row_idx={row_id}")
-            status = clean(rec["status"])
+            recovery_status = clean(rec["status"])
             manifest_compound_id = clean(row["compound_chembl_id"])
             recovery_compound_id = clean(rec["compound_chembl_id"])
             if (
@@ -215,59 +309,53 @@ def build_queries(
                     "CONFLICTING_MANIFEST_RECOVERY_COMPOUND_ID: "
                     f"selected50_row_idx={row_id}"
                 )
-            if status == "UNRESOLVED":
-                reason = "unresolved_accepted_chemistry_evidence"
+            if recovery_status == "UNRESOLVED":
+                resolution_categories["accepted_unresolved"] += 1
                 exclusions.append(
                     {
                         "original_row_id": row_id,
+                        "selected50_row_idx": row_id,
                         "gp": gp,
                         "compound_id": clean(row["compound_chembl_id"]),
-                        "reason": reason,
-                        "evidence_status": status,
+                        "compound_chembl_id": clean(row["compound_chembl_id"]),
+                        "manifest_smiles": manifest_raw,
+                        "manifest_canonical_smiles": manifest_canonical_raw,
+                        "recovery_status": recovery_status,
+                        "exclusion_reason": "unresolved_accepted_chemistry_evidence",
+                        "evidence_identities": evidence,
                     }
                 )
                 continue
-            if status != "RECOVERED":
+            if recovery_status != "RECOVERED":
                 raise ValueError(
-                    f"unsupported recovery status {status!r} for selected50_row_idx={row_id}"
+                    f"unsupported recovery status {recovery_status!r} for selected50_row_idx={row_id}"
                 )
-            recovery_smiles = _optional_canonical_smiles(
-                rec["canonical_smiles"], f"selected50_row_idx={row_id} recovery"
+            smiles = canonical_smiles(
+                rec["canonical_smiles"],
+                f"selected50_row_idx={row_id} accepted recovery",
             )
-            if recovery_smiles is None:
-                raise ValueError(
-                    f"selected50_row_idx={row_id} recovery: missing or invalid canonical SMILES "
-                    f"{clean(rec['canonical_smiles'])!r}"
-                )
-            if manifest_smiles is not None and manifest_smiles != recovery_smiles:
-                raise ValueError(
-                    "CONFLICTING_MANIFEST_RECOVERY_CHEMISTRY: "
-                    f"selected50_row_idx={row_id}"
-                )
-            smiles = manifest_smiles if manifest_smiles is not None else recovery_smiles
-            source = (
-                "frozen_selected50_manifest+positive_recovery_accepted.tsv"
-                if manifest_smiles is not None
-                else "positive_recovery_accepted.tsv"
-            )
-        else:
-            if manifest_smiles is None:
-                raise ValueError(
-                    "manifest positive lacks accepted recovery for "
-                    f"selected50_row_idx={row_id}: missing or invalid canonical SMILES "
-                    f"{manifest_raw!r}"
-                )
-            smiles = manifest_smiles
+            resolution_method = "accepted_recovery"
+            resolution_categories["accepted_recovered"] += 1
+        elif resolution_method == "manifest_smiles_and_canonical_agree":
+            resolution_categories["manifest_agreement_resolved"] += 1
+        elif resolution_method == "manifest_smiles_canonicalized":
+            resolution_categories["manifest_smiles_canonicalized"] += 1
+        elif resolution_method == "manifest_canonical_smiles":
+            resolution_categories["manifest_canonical_resolved"] += 1
+        assert smiles is not None and resolution_method is not None
         eligible_rows.append(
             {
                 "original_row_id": row_id,
+                "selected50_row_idx": row_id,
                 "gp": gp,
                 "canonical_smiles": smiles,
                 "compound_id": clean(row["compound_chembl_id"]),
-                "chemistry_status": status,
-                "chemistry_evidence_source": source,
-                "recovery_status": status if rec is not None else "NOT_REQUIRED",
-                "evidence_identities": json.dumps(sorted(evidence_by_row.get(row_id, [])), separators=(",", ":")),
+                "compound_chembl_id": clean(row["compound_chembl_id"]),
+                "manifest_smiles": manifest_raw,
+                "manifest_canonical_smiles": manifest_canonical_raw,
+                "chemistry_resolution_method": resolution_method,
+                "recovery_status": recovery_status,
+                "evidence_identities": evidence,
             }
         )
     if len(eligible_rows) != expected_eligible:
@@ -276,10 +364,6 @@ def build_queries(
         )
     if len(eligible_rows) + len(exclusions) != len(positive):
         raise ValueError("included/excluded selected50 denominator does not reconcile")
-    extra_recovery = sorted(set(recovery) - set(row_ids))
-    if extra_recovery:
-        raise ValueError(f"recovery contains rows outside selected50 positives: {extra_recovery[:10]}")
-
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in eligible_rows:
         grouped[(row["gp"], row["canonical_smiles"])].append(row)
@@ -310,6 +394,12 @@ def build_queries(
         raise ValueError("stable query ID collision")
     per_gp_eligible = Counter(row["gp"] for row in eligible_rows)
     per_gp_excluded = Counter(row["gp"] for row in exclusions)
+    per_gp_methods = Counter(
+        (row["gp"], row["chemistry_resolution_method"]) for row in eligible_rows
+    )
+    per_gp_unresolved = Counter(
+        row["gp"] for row in exclusions if row["recovery_status"] == "UNRESOLVED"
+    )
     gp_summary = [
         {
             "gp": gp,
@@ -317,9 +407,36 @@ def build_queries(
             "eligible_positive_rows": per_gp_eligible[gp],
             "excluded_positive_rows": per_gp_excluded[gp],
             "unique_eligible_queries": sum(row["gp"] == gp for row in queries),
+            "manifest_agreement_resolved": per_gp_methods[
+                (gp, "manifest_smiles_and_canonical_agree")
+            ],
+            "manifest_canonical_resolved": per_gp_methods[
+                (gp, "manifest_canonical_smiles")
+            ],
+            "manifest_smiles_canonicalized": per_gp_methods[
+                (gp, "manifest_smiles_canonicalized")
+            ],
+            "accepted_recovered": per_gp_methods[(gp, "accepted_recovery")],
+            "accepted_unresolved": per_gp_unresolved[gp],
         }
         for gp in frozen_gps
     ]
+    category_counts = {
+        **{name: manifest_categories[name] for name in (
+            "manifest_both_present", "manifest_smiles_only",
+            "manifest_canonical_only", "manifest_both_missing",
+        )},
+        **{name: resolution_categories[name] for name in (
+            "manifest_agreement_resolved", "manifest_smiles_canonicalized",
+            "accepted_recovered", "accepted_unresolved",
+        )},
+        "original_positive_rows": len(positive),
+        "eligible_positive_rows": len(eligible_rows),
+        "excluded_positive_rows": len(exclusions),
+        "unique_eligible_queries": len(queries),
+    }
+    if expected_original == 2700 and expected_eligible == 2691:
+        validate_production_counts(category_counts)
     meta = {
         "manifest_path": str(manifest_path),
         "manifest_sha256": manifest_hash,
@@ -327,6 +444,7 @@ def build_queries(
         "recovery_provenance_path": str(recovery_prov_path),
         "observed_query_gps": sorted({row["gp"] for row in queries}),
         "gps_with_no_eligible_query": [gp for gp in frozen_gps if not per_gp_eligible[gp]],
+        "category_counts": category_counts,
     }
     return queries, provenance, exclusions, gp_summary, meta
 
@@ -426,6 +544,7 @@ def materialize(args: argparse.Namespace) -> dict[str, Any]:
         "frozen_gp_list_sha256": gp_hash,
         "frozen_gp_count": len(gps),
         **query_meta,
+        **query_meta["category_counts"],
     }
     staging: Path | None = None
     try:
@@ -438,15 +557,23 @@ def materialize(args: argparse.Namespace) -> dict[str, Any]:
         _run_test_hook("after_first_staging_write", staging, output_root)
         write_tsv(staging / REFERENCE_NAME, references, ("stable_reference_id", "canonical_smiles", "source_pool"))
         write_tsv(staging / PROVENANCE_NAME, provenance, (
-            "stable_query_id", "original_row_id", "gp", "canonical_smiles", "compound_id",
-            "chemistry_status", "chemistry_evidence_source", "recovery_status", "evidence_identities",
+            "stable_query_id", "original_row_id", "selected50_row_idx", "gp",
+            "canonical_smiles", "compound_id", "compound_chembl_id",
+            "manifest_smiles", "manifest_canonical_smiles",
+            "chemistry_resolution_method", "recovery_status", "evidence_identities",
         ))
         write_tsv(staging / EXCLUSIONS_NAME, exclusions, (
-            "original_row_id", "gp", "compound_id", "reason", "evidence_status",
+            "original_row_id", "selected50_row_idx", "gp", "compound_id",
+            "compound_chembl_id", "manifest_smiles",
+            "manifest_canonical_smiles", "recovery_status", "exclusion_reason",
+            "evidence_identities",
         ))
         write_tsv(staging / GP_SUMMARY_NAME, gp_summary, (
             "gp", "original_positive_rows", "eligible_positive_rows",
             "excluded_positive_rows", "unique_eligible_queries",
+            "manifest_agreement_resolved", "manifest_canonical_resolved",
+            "manifest_smiles_canonicalized", "accepted_recovered",
+            "accepted_unresolved",
         ))
         write_tsv(staging / "benchmark_query_100.tsv", bq, (
             "stable_query_id", "gp", "canonical_smiles", "chemistry_status",
@@ -482,6 +609,8 @@ def materialize(args: argparse.Namespace) -> dict[str, Any]:
             "benchmark_subset_counts": {"queries": len(bq), "references": len(br)},
             "stable_query_id_policy": STABLE_QUERY_ID_POLICY,
             "manifest_recovery_reconciliation_policy": MANIFEST_RECOVERY_RECONCILIATION_POLICY,
+            "category_counts": query_meta["category_counts"],
+            **query_meta["category_counts"],
             "validation_failures": [],
             "output_sha256": output_hashes,
         }

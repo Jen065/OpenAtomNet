@@ -44,12 +44,12 @@ class MaterializerTests(unittest.TestCase):
         bundle, evidence, old = root / "bundle", root / "evidence", root / "old"
         bundle.mkdir(); evidence.mkdir(); old.mkdir()
         manifest = [
-            {"selected50_row_idx": "1", "gp": "GP1", "label": "1", "canonical_smiles": "CCO", "compound_chembl_id": "A"},
-            {"selected50_row_idx": "2", "gp": "GP1", "label": "1", "canonical_smiles": "CCO", "compound_chembl_id": "A"},
-            {"selected50_row_idx": "3", "gp": "GP2", "label": "1", "canonical_smiles": "", "compound_chembl_id": "B"},
-            {"selected50_row_idx": "4", "gp": "GP2", "label": "1", "canonical_smiles": "", "compound_chembl_id": "C"},
-            {"selected50_row_idx": "5", "gp": "GP1", "label": "0", "canonical_smiles": "CCC", "compound_chembl_id": "D"},
-            {"selected50_row_idx": "6", "gp": "GP2", "label": "1", "canonical_smiles": "CCO", "compound_chembl_id": "A"},
+            {"selected50_row_idx": "1", "gp": "GP1", "label": "1", "smiles": "OCC", "canonical_smiles": "CCO", "compound_chembl_id": "A"},
+            {"selected50_row_idx": "2", "gp": "GP1", "label": "1", "smiles": "CCO", "canonical_smiles": "", "compound_chembl_id": "A"},
+            {"selected50_row_idx": "3", "gp": "GP2", "label": "1", "smiles": "", "canonical_smiles": "", "compound_chembl_id": "B"},
+            {"selected50_row_idx": "4", "gp": "GP2", "label": "1", "smiles": "", "canonical_smiles": "", "compound_chembl_id": "C"},
+            {"selected50_row_idx": "5", "gp": "GP1", "label": "0", "smiles": "CCC", "canonical_smiles": "CCC", "compound_chembl_id": "D"},
+            {"selected50_row_idx": "6", "gp": "GP2", "label": "1", "smiles": "", "canonical_smiles": "CCO", "compound_chembl_id": "A"},
         ]
         if shuffle:
             manifest = list(reversed(manifest))
@@ -98,6 +98,16 @@ class MaterializerTests(unittest.TestCase):
     def rows(self, path: Path) -> list[dict[str, str]]:
         return mod.read_tsv(path)[1]
 
+    def mutate_manifest(self, args: argparse.Namespace, mutate) -> None:
+        hashes_path = args.selected50_evidence_root / "input_hashes.json"
+        hashes = json.loads(hashes_path.read_text())
+        path = Path(hashes["frozen_selected50_manifest"]["path"])
+        _, rows = mod.read_tsv(path)
+        mutate(rows)
+        write_tsv(path, rows, True)
+        hashes["frozen_selected50_manifest"]["sha256"] = mod.sha256_file(path)
+        hashes_path.write_text(json.dumps(hashes), encoding="utf-8")
+
     def test_aggregation_denominators_exclusions_and_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             args, summary = self.run_fixture(Path(tmp))
@@ -117,9 +127,97 @@ class MaterializerTests(unittest.TestCase):
                 {"A"},
             )
             self.assertEqual(json.loads(next(r for r in prov if r["original_row_id"] == "3")["evidence_identities"]), ["e1", "e2"])
+            raw_only = next(r for r in prov if r["original_row_id"] == "2")
+            self.assertEqual(raw_only["manifest_smiles"], "CCO")
+            self.assertEqual(raw_only["manifest_canonical_smiles"], "")
+            self.assertEqual(
+                raw_only["chemistry_resolution_method"],
+                "manifest_smiles_canonicalized",
+            )
+            self.assertEqual(raw_only["recovery_status"], "NOT_REQUIRED")
             exclusions = self.rows(args.output_root / mod.EXCLUSIONS_NAME)
             self.assertEqual(exclusions[0]["original_row_id"], "4")
+            self.assertEqual(exclusions[0]["recovery_status"], "UNRESOLVED")
             self.assertEqual(summary["eligible_positive_rows"] + summary["excluded_positive_rows"], 5)
+
+    def test_manifest_reconciliation_fail_closed_cases(self) -> None:
+        cases = (
+            (lambda rows: rows[0].update(smiles="CCN"), "CONFLICTING_MANIFEST_SMILES_AND_CANONICAL_SMILES"),
+            (lambda rows: rows[0].update(smiles="invalid"), "INVALID_MANIFEST_SMILES"),
+            (lambda rows: rows[0].update(canonical_smiles="invalid"), "INVALID_MANIFEST_CANONICAL_SMILES"),
+        )
+        for mutate, error in cases:
+            with self.subTest(error=error):
+                self.assert_failure_absent(
+                    lambda args, fn=mutate: self.mutate_manifest(args, fn), error
+                )
+
+    def test_row_1240_analogue_uses_raw_manifest_without_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.fixture(Path(tmp))
+            self.mutate_manifest(
+                args,
+                lambda rows: rows[1].update(
+                    selected50_row_idx="1240",
+                    gp="GP1",
+                    compound_chembl_id="CHEMBL453372",
+                    smiles="OCC",
+                    canonical_smiles="",
+                ),
+            )
+            with patch.object(mod, "EXPECTED_GP_SHA256", mod.sha256_file(args.gp_list)), patch.object(
+                mod, "canonicalize_smiles", self.synthetic_canonical
+            ):
+                mod.materialize(args)
+            row = next(
+                item for item in self.rows(args.output_root / mod.PROVENANCE_NAME)
+                if item["original_row_id"] == "1240"
+            )
+            self.assertEqual(row["canonical_smiles"], "CCO")
+            self.assertEqual(row["chemistry_resolution_method"], "manifest_smiles_canonicalized")
+            self.assertEqual(row["recovery_status"], "NOT_REQUIRED")
+            self.assertEqual(
+                row["stable_query_id"],
+                "selected50_active::" + hashlib.sha256(b"GP1\tCCO").hexdigest(),
+            )
+
+    def test_structureless_row_missing_recovery_is_rejected(self) -> None:
+        def mutate(args):
+            path = args.selected50_evidence_root / "positive_recovery_accepted.tsv"
+            _, rows = mod.read_tsv(path)
+            write_tsv(path, rows[1:])
+
+        self.assert_failure_absent(
+            mutate,
+            "missing recovery IDs=\\['3'\\].*MISSING_ACCEPTED_RECOVERY",
+        )
+
+    def test_exact_manifest_recovery_set_and_category_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args, summary = self.run_fixture(Path(tmp))
+            expected = {
+                "manifest_both_present": 1,
+                "manifest_smiles_only": 1,
+                "manifest_canonical_only": 1,
+                "manifest_both_missing": 2,
+                "manifest_agreement_resolved": 1,
+                "manifest_smiles_canonicalized": 1,
+                "accepted_recovered": 1,
+                "accepted_unresolved": 1,
+                "original_positive_rows": 5,
+                "eligible_positive_rows": 4,
+                "excluded_positive_rows": 1,
+                "unique_eligible_queries": 3,
+            }
+            self.assertEqual(summary["category_counts"], expected)
+            config = json.loads((args.output_root / "resolved_config.json").read_text())
+            self.assertEqual(config["category_counts"], expected)
+
+    def test_production_category_mismatch_fails_before_publication(self) -> None:
+        counts = dict(mod.PRODUCTION_COUNTS)
+        counts["manifest_smiles_only"] -= 1
+        with self.assertRaisesRegex(ValueError, "production category-count mismatch"):
+            mod.validate_production_counts(counts)
 
     def test_hash_id_derivation_is_full_lowercase_and_gp_specific(self) -> None:
         digest = hashlib.sha256(b"GP1\tCCO").hexdigest()
@@ -155,7 +253,8 @@ class MaterializerTests(unittest.TestCase):
             _, rows = mod.read_tsv(manifest)
             rows.append({
                 "selected50_row_idx": "7", "gp": "GP1", "label": "1",
-                "canonical_smiles": "CCC", "compound_chembl_id": "UNRELATED",
+                "smiles": "CCC", "canonical_smiles": "CCC",
+                "compound_chembl_id": "UNRELATED",
             })
             write_tsv(manifest, rows, True)
             hashes["frozen_selected50_manifest"]["sha256"] = mod.sha256_file(manifest)
@@ -188,7 +287,7 @@ class MaterializerTests(unittest.TestCase):
 
         self.assert_failure_absent(mutate, "manifest hash mismatch")
 
-    def test_conflicting_manifest_and_recovery_chemistry_rejected(self) -> None:
+    def test_raw_only_manifest_row_in_recovery_is_rejected(self) -> None:
         def mutate(args):
             path = args.selected50_evidence_root / "positive_recovery_accepted.tsv"
             _, rows = mod.read_tsv(path)
@@ -199,19 +298,11 @@ class MaterializerTests(unittest.TestCase):
             })
             write_tsv(path, rows)
 
-        self.assert_failure_absent(mutate, "CONFLICTING_MANIFEST_RECOVERY_CHEMISTRY")
+        self.assert_failure_absent(mutate, "unexpected recovery IDs=\\['1'\\]")
 
-    def test_equivalent_manifest_and_recovery_serializations_are_reconciled(self) -> None:
+    def test_equivalent_manifest_serializations_are_reconciled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             args = self.fixture(Path(tmp))
-            path = args.selected50_evidence_root / "positive_recovery_accepted.tsv"
-            _, rows = mod.read_tsv(path)
-            rows.append({
-                "selected50_row_idx": "1", "gp": "GP1", "label": "1",
-                "compound_chembl_id": "A", "status": "RECOVERED",
-                "canonical_smiles": "OCC",
-            })
-            write_tsv(path, rows)
             with patch.object(mod, "EXPECTED_GP_SHA256", mod.sha256_file(args.gp_list)), patch.object(
                 mod, "canonicalize_smiles", self.synthetic_canonical
             ):
@@ -232,15 +323,11 @@ class MaterializerTests(unittest.TestCase):
                 mod.MANIFEST_RECOVERY_RECONCILIATION_POLICY,
             )
 
-    def test_conflicting_manifest_and_recovery_compound_ids_rejected(self) -> None:
+    def test_conflicting_recovery_compound_ids_rejected(self) -> None:
         def mutate(args):
             path = args.selected50_evidence_root / "positive_recovery_accepted.tsv"
             _, rows = mod.read_tsv(path)
-            rows.append({
-                "selected50_row_idx": "1", "gp": "GP1", "label": "1",
-                "compound_chembl_id": "OTHER", "status": "RECOVERED",
-                "canonical_smiles": "CCO",
-            })
+            rows[0]["compound_chembl_id"] = "OTHER"
             write_tsv(path, rows)
 
         self.assert_failure_absent(mutate, "CONFLICTING_MANIFEST_RECOVERY_COMPOUND_ID")
