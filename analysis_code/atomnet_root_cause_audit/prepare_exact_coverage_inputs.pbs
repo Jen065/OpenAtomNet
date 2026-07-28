@@ -2,14 +2,16 @@
 #PBS -l select=1:ncpus=2:mem=16gb
 #PBS -l walltime=01:00:00
 
-set -u
-set -o pipefail
+set -Eeuo pipefail
 
 readonly REL_DIR="analysis_code/atomnet_root_cause_audit"
 readonly MATERIALIZER_REL="${REL_DIR}/prepare_exact_coverage_inputs.py"
 readonly PBS_REL="${REL_DIR}/prepare_exact_coverage_inputs.pbs"
 readonly SUBMIT_REL="${REL_DIR}/submit_prepare_exact_coverage_inputs.sh"
+readonly TEST_REL="${REL_DIR}/test_prepare_exact_coverage_inputs_wrapper.py"
 readonly EXPECTED_MATERIALIZER_COMMIT="89244879765064af3a1372d71f9b3d35b5df1184"
+readonly PRODUCTION_PYTHON="/rds/general/user/mm3222/home/.venvs/atomnet_audit_py3108_rdkit2026_3_4/bin/python"
+readonly PRODUCTION_PYTHON_RUNTIME_LIB="/sw-eb/software/Python/3.10.8-GCCcore-12.2.0/lib"
 
 die_early() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -36,13 +38,14 @@ git -C "$REPO_ROOT" cat-file -e "${PINNED_COMMIT}^{commit}" 2>/dev/null ||
     die_early "expected materializer commit does not resolve: $PINNED_COMMIT"
 git -C "$REPO_ROOT" cat-file -e "${PINNED_COMMIT}:${MATERIALIZER_REL}" 2>/dev/null ||
     die_early "materializer is absent from expected commit: $PINNED_COMMIT"
-for rel in "$MATERIALIZER_REL" "$PBS_REL" "$SUBMIT_REL"; do
+SOURCE_RELS=("$MATERIALIZER_REL" "$PBS_REL" "$SUBMIT_REL" "$TEST_REL")
+for rel in "${SOURCE_RELS[@]}"; do
     git -C "$REPO_ROOT" ls-files --error-unmatch "$rel" >/dev/null 2>&1 ||
         die_early "required source is not committed: $rel"
 done
-git -C "$REPO_ROOT" diff --quiet HEAD -- "$MATERIALIZER_REL" "$PBS_REL" "$SUBMIT_REL" ||
+git -C "$REPO_ROOT" diff --quiet HEAD -- "${SOURCE_RELS[@]}" ||
     die_early "required source differs from HEAD"
-git -C "$REPO_ROOT" diff --cached --quiet HEAD -- "$MATERIALIZER_REL" "$PBS_REL" "$SUBMIT_REL" ||
+git -C "$REPO_ROOT" diff --cached --quiet HEAD -- "${SOURCE_RELS[@]}" ||
     die_early "required source has staged changes"
 EXPECTED_BLOB="$(git -C "$REPO_ROOT" rev-parse "${PINNED_COMMIT}:${MATERIALIZER_REL}")" ||
     die_early "cannot resolve expected materializer blob"
@@ -55,30 +58,57 @@ EXECUTION_HEAD_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" ||
 MATERIALIZER="${REPO_ROOT}/${MATERIALIZER_REL}"
 PBS_WRAPPER="${REPO_ROOT}/${PBS_REL}"
 SUBMIT_WRAPPER="${REPO_ROOT}/${SUBMIT_REL}"
-MATERIALIZER_HASH="$(sha256sum "$MATERIALIZER" | awk '{print $1}')" ||
-    die_early "cannot hash materializer"
-PBS_HASH="$(sha256sum "$PBS_WRAPPER" | awk '{print $1}')" ||
-    die_early "cannot hash PBS wrapper"
-SUBMIT_HASH="$(sha256sum "$SUBMIT_WRAPPER" | awk '{print $1}')" ||
-    die_early "cannot hash submission wrapper"
+TEST_WRAPPER="${REPO_ROOT}/${TEST_REL}"
+SOURCE_BLOBS=()
+SOURCE_HASHES=()
+for rel in "${SOURCE_RELS[@]}"; do
+    SOURCE_BLOBS+=("$(git -C "$REPO_ROOT" rev-parse "HEAD:${rel}")") ||
+        die_early "cannot resolve Git blob: $rel"
+    SOURCE_HASHES+=("$(sha256sum "$REPO_ROOT/$rel" | awk '{print $1}')") ||
+        die_early "cannot SHA256 hash source: $rel"
+done
 
 OUTPUT_PARENT="${ATOMNET_OUTPUT_PARENT:-/rds/general/ephemeral/user/mm3222/ephemeral/AtomNet}"
 SELECTED50_ROOT="${ATOMNET_SELECTED50_EVIDENCE_ROOT:-${OUTPUT_PARENT}/selected50_accepted_chemistry_evidence_final_20260727T174523Z}"
 OLD_TRAINING_ROOT="${ATOMNET_OLD_TRAINING_CHEMISTRY_ROOT:-${OUTPUT_PARENT}/old_training_chemistry_20260728T133001Z_3475446.pbs-7/artifacts}"
 GP_LIST="${ATOMNET_GP_LIST:-${OUTPUT_PARENT}/eval_bundles/selected50_atomnet_aligned_memmap_20260607/selected50_gp_list.txt}"
-PYTHON="${ATOMNET_PRODUCTION_PYTHON:-/rds/general/user/mm3222/home/.venvs/atomnet_audit_py3108_rdkit2026_3_4/bin/python}"
+PYTHON="$PRODUCTION_PYTHON"
+PYTHON_RUNTIME_LIB="$PRODUCTION_PYTHON_RUNTIME_LIB"
 TIME_BIN="${ATOMNET_TIME_BIN:-/usr/bin/time}"
 
 if [[ -n "${ATOMNET_WRAPPER_TEST_ROOT:-}" ]]; then
     TEST_ROOT="$(realpath -m "$ATOMNET_WRAPPER_TEST_ROOT")"
-    for path in "$OUTPUT_PARENT" "$SELECTED50_ROOT" "$OLD_TRAINING_ROOT" "$GP_LIST" "$PYTHON" "$TIME_BIN"; do
+    PYTHON="${ATOMNET_PRODUCTION_PYTHON:-$PYTHON}"
+    PYTHON_RUNTIME_LIB="${ATOMNET_TEST_PYTHON_RUNTIME_LIB:-$PYTHON_RUNTIME_LIB}"
+    for path in "$OUTPUT_PARENT" "$SELECTED50_ROOT" "$OLD_TRAINING_ROOT" "$GP_LIST" "$PYTHON" "$PYTHON_RUNTIME_LIB" "$TIME_BIN"; do
         resolved="$(realpath -m "$path")"
         [[ "$resolved" == "$TEST_ROOT" || "$resolved" == "$TEST_ROOT/"* ]] ||
             die_early "test path escapes ATOMNET_WRAPPER_TEST_ROOT: $path"
     done
-elif [[ -n "${ATOMNET_OUTPUT_PARENT:-}${ATOMNET_SELECTED50_EVIDENCE_ROOT:-}${ATOMNET_OLD_TRAINING_CHEMISTRY_ROOT:-}${ATOMNET_GP_LIST:-}${ATOMNET_PRODUCTION_PYTHON:-}${ATOMNET_TIME_BIN:-}" ]]; then
+elif [[ -n "${ATOMNET_OUTPUT_PARENT:-}${ATOMNET_SELECTED50_EVIDENCE_ROOT:-}${ATOMNET_OLD_TRAINING_CHEMISTRY_ROOT:-}${ATOMNET_GP_LIST:-}${ATOMNET_PRODUCTION_PYTHON:-}${ATOMNET_TEST_PYTHON_RUNTIME_LIB:-}${ATOMNET_TIME_BIN:-}${ATOMNET_TEST_FAIL_METADATA_WRITE:-}${ATOMNET_TEST_STATUS_SERIALIZATION_FAILURE:-}${ATOMNET_TEST_STATUS_RENAME_FAILURE:-}${ATOMNET_TEST_TIME_REPORT_PUBLICATION_FAILURE:-}${ATOMNET_TEST_CHILD_EXIT_MODE:-}" ]]; then
     die_early "path overrides require ATOMNET_WRAPPER_TEST_ROOT"
 fi
+
+# Bootstrap is deliberately shell-only until the configured interpreter is proven.
+[[ -x "$PYTHON" ]] || die_early "production Python is absent or not executable: $PYTHON"
+LIBPYTHON="${PYTHON_RUNTIME_LIB}/libpython3.10.so.1.0"
+[[ -f "$LIBPYTHON" && -r "$LIBPYTHON" ]] ||
+    die_early "exact matching libpython is absent or unreadable: $LIBPYTHON"
+PYTHON_RESOLVED="$(readlink -f "$PYTHON")" ||
+    die_early "cannot resolve production Python: $PYTHON"
+export LD_LIBRARY_PATH="${PYTHON_RUNTIME_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+RUNTIME_VERSIONS="$("$PYTHON" -c \
+    'import sys; from rdkit import rdBase; print(".".join(map(str, sys.version_info[:3]))); print(rdBase.rdkitVersion)' 2>/dev/null)" ||
+    die_early "production Python cannot start with the configured runtime"
+mapfile -t RUNTIME_VERSION_LINES <<<"$RUNTIME_VERSIONS"
+[[ "${#RUNTIME_VERSION_LINES[@]}" -eq 2 ]] ||
+    die_early "runtime preflight returned unexpected output"
+PYTHON_VERSION="${RUNTIME_VERSION_LINES[0]}"
+RDKIT_VERSION="${RUNTIME_VERSION_LINES[1]}"
+[[ "$PYTHON_VERSION" == "3.10.8" ]] ||
+    die_early "unexpected Python version: $PYTHON_VERSION"
+[[ "$RDKIT_VERSION" == "2026.03.4" ]] ||
+    die_early "unexpected RDKit version: $RDKIT_VERSION"
 
 SAFE_JOBID="$(printf '%s' "$PBS_JOBID" | sed 's/[^A-Za-z0-9._-]/_/g')"
 [[ -n "$SAFE_JOBID" ]] || die_early "sanitized PBS_JOBID is empty"
@@ -89,67 +119,164 @@ ARTIFACTS="${RUN_ROOT}/artifacts"
 
 mkdir -p -m 0750 "$RUN_ROOT" || die_early "cannot create run root"
 STATUS_WRITTEN=0
-SCIENTIFIC_EXIT_CODE=-1
+SCIENTIFIC_EXIT_CODE=""
+TIME_WRAPPER_EXIT_CODE=""
 FAILING_STAGE="metadata"
 COMPLETION_VALIDATED=false
+readonly STATUS_PUBLICATION_EXIT_CODE=75
+TIME_REPORT_TMP=""
+SCI_EXIT_PATH=""
+
+metadata_target() {
+    local stage="$1"
+    local target="$2"
+    if [[ "${ATOMNET_TEST_FAIL_METADATA_WRITE:-}" == "$stage" ]]; then
+        printf '%s\n' "$RUN_ROOT"
+    else
+        printf '%s\n' "$target"
+    fi
+}
 
 write_status() {
     local status="$1"
-    "$PYTHON" - "$RUN_ROOT/wrapper_status.json" "$status" "$COMPLETION_VALIDATED" \
-        "$SCIENTIFIC_EXIT_CODE" "$FAILING_STAGE" "$(hostname)" "$PBS_JOBID" \
+    local wrapper_exit_code="$2"
+    local target="$RUN_ROOT/wrapper_status.json"
+    local temporary
+    local serialization_rc
+    local rename_rc
+    temporary="$(mktemp "${RUN_ROOT}/.wrapper_status.XXXXXX.tmp")" || return $STATUS_PUBLICATION_EXIT_CODE
+    if [[ -n "${ATOMNET_WRAPPER_TEST_ROOT:-}" ]]; then
+        printf '%s\n' "$temporary" >>"${TEST_ROOT}/status-temp-paths.log"
+    fi
+    if [[ "$status" == "PASS" && ( "$wrapper_exit_code" -ne 0 || "$COMPLETION_VALIDATED" != true || "${SCIENTIFIC_EXIT_CODE:-}" -ne 0 || -n "$FAILING_STAGE" ) ]]; then
+        rm -f "$temporary"
+        return 1
+    fi
+    if [[ "$status" == "FAIL" && "$wrapper_exit_code" -eq 0 ]]; then
+        rm -f "$temporary"
+        return 1
+    fi
+    if "$PYTHON" - "$temporary" "$status" "$wrapper_exit_code" \
+        "$COMPLETION_VALIDATED" "$SCIENTIFIC_EXIT_CODE" \
+        "$TIME_WRAPPER_EXIT_CODE" "$FAILING_STAGE" \
+        "$(hostname)" "$PBS_JOBID" \
         "$RUN_ROOT" "$PINNED_COMMIT" "$EXECUTION_HEAD_COMMIT" "$CURRENT_BLOB" \
-        "$PBS_HASH" "$SUBMIT_HASH" <<'PY'
-import json, os, sys, tempfile
+        "${ATOMNET_TEST_STATUS_SERIALIZATION_FAILURE:-}" \
+        "${SOURCE_RELS[@]}" -- "${SOURCE_BLOBS[@]}" -- "${SOURCE_HASHES[@]}" <<'PY'
+import json, sys
 target = sys.argv[1]
+first = sys.argv.index("--")
+second = sys.argv.index("--", first + 1)
+rels = sys.argv[15:first]
+blobs = sys.argv[first + 1:second]
+hashes = sys.argv[second + 1:]
 value = {
     "status": sys.argv[2],
-    "completion_validated": sys.argv[3] == "true",
-    "scientific_exit_code": int(sys.argv[4]),
-    "failing_stage": sys.argv[5],
-    "hostname": sys.argv[6],
-    "pbs_job_id": sys.argv[7],
-    "run_root": sys.argv[8],
-    "expected_materializer_commit": sys.argv[9],
-    "execution_head_commit": sys.argv[10],
-    "materializer_blob_hash": sys.argv[11],
-    "pbs_wrapper_sha256": sys.argv[12],
-    "submission_wrapper_sha256": sys.argv[13],
+    "wrapper_exit_code": int(sys.argv[3]),
+    "completion_validated": sys.argv[4] == "true",
+    "scientific_exit_code": int(sys.argv[5]) if sys.argv[5] else None,
+    "time_wrapper_exit_code": int(sys.argv[6]) if sys.argv[6] else None,
+    "failing_stage": sys.argv[7],
+    "hostname": sys.argv[8],
+    "pbs_job_id": sys.argv[9],
+    "run_root": sys.argv[10],
+    "expected_materializer_commit": sys.argv[11],
+    "execution_head_commit": sys.argv[12],
+    "materializer_blob_hash": sys.argv[13],
+    "sources": {
+        rel: {"git_blob": blob, "sha256": digest}
+        for rel, blob, digest in zip(rels, blobs, hashes, strict=True)
+    },
 }
-fd, temporary = tempfile.mkstemp(prefix=".wrapper_status.", dir=os.path.dirname(target))
-with os.fdopen(fd, "w", encoding="utf-8") as handle:
+with open(target, "w", encoding="utf-8") as handle:
+    if sys.argv[14] == sys.argv[2]:
+        handle.write('{"partial":')
+        handle.flush()
+        raise SystemExit(73)
     json.dump(value, handle, sort_keys=True, indent=2)
     handle.write("\n")
-os.replace(temporary, target)
 PY
+    then
+        :
+    else
+        serialization_rc=$?
+        rm -f "$temporary"
+        return "$serialization_rc"
+    fi
+    if [[ "${ATOMNET_TEST_STATUS_RENAME_FAILURE:-}" == "$status" ]]; then
+        rename_rc=74
+    elif mv -f "$temporary" "$target"; then
+        rename_rc=0
+    else
+        rename_rc=$?
+    fi
+    if [[ "$rename_rc" -ne 0 ]]; then
+        rm -f "$temporary"
+        return "$rename_rc"
+    fi
     STATUS_WRITTEN=1
 }
-trap 'rc=$?; if [[ $STATUS_WRITTEN -eq 0 ]]; then FAILING_STAGE="${FAILING_STAGE:-wrapper}"; write_status FAIL 2>/dev/null || true; fi; exit $rc' EXIT
+cleanup_time_temporaries() {
+    [[ -z "$TIME_REPORT_TMP" ]] || rm -f "$TIME_REPORT_TMP"
+    [[ -z "$SCI_EXIT_PATH" ]] || rm -f "$SCI_EXIT_PATH" "${SCI_EXIT_PATH}".*.tmp
+}
+on_exit() {
+    local rc=$?
+    local status_rc=0
+    trap - EXIT
+    set +e
+    cleanup_time_temporaries
+    if [[ $STATUS_WRITTEN -eq 0 ]]; then
+        if [[ $rc -eq 0 ]]; then
+            rc=$STATUS_PUBLICATION_EXIT_CODE
+        fi
+        [[ -n "$FAILING_STAGE" ]] || FAILING_STAGE="wrapper"
+        write_status FAIL "$rc"
+        status_rc=$?
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
 
-printf '%s\n' "$EXECUTION_HEAD_COMMIT" >"$RUN_ROOT/source_commit.txt"
-"$PYTHON" - "$RUN_ROOT/source_hashes.json" "$PINNED_COMMIT" \
-    "$EXECUTION_HEAD_COMMIT" "$CURRENT_BLOB" "$MATERIALIZER_HASH" "$PBS_HASH" \
-    "$SUBMIT_HASH" <<'PY'
+FAILING_STAGE="metadata_source_commit"
+SOURCE_COMMIT_TARGET="$(metadata_target source_commit "$RUN_ROOT/source_commit.txt")"
+printf '%s\n' "$EXECUTION_HEAD_COMMIT" >"$SOURCE_COMMIT_TARGET"
+FAILING_STAGE="metadata_source_hashes"
+SOURCE_HASHES_TARGET="$(metadata_target source_hashes "$RUN_ROOT/source_hashes.json")"
+"$PYTHON" - "$SOURCE_HASHES_TARGET" "$PINNED_COMMIT" \
+    "$EXECUTION_HEAD_COMMIT" "${SOURCE_RELS[@]}" -- "${SOURCE_BLOBS[@]}" -- \
+    "${SOURCE_HASHES[@]}" <<'PY'
 import json, sys
+first = sys.argv.index("--")
+second = sys.argv.index("--", first + 1)
+rels = sys.argv[4:first]
+blobs = sys.argv[first + 1:second]
+hashes = sys.argv[second + 1:]
 value = {
     "expected_materializer_commit": sys.argv[2],
     "execution_head_commit": sys.argv[3],
-    "materializer_blob_hash": sys.argv[4],
-    "materializer_sha256": sys.argv[5],
-    "pbs_wrapper_sha256": sys.argv[6],
-    "submission_wrapper_sha256": sys.argv[7],
+    "sources": {
+        rel: {"git_blob": blob, "sha256": digest}
+        for rel, blob, digest in zip(rels, blobs, hashes, strict=True)
+    },
 }
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
     json.dump(value, handle, sort_keys=True, indent=2)
     handle.write("\n")
 PY
 
+FAILING_STAGE="metadata_command"
 COMMAND=("$PYTHON" "$MATERIALIZER"
     --selected50-evidence-root "$SELECTED50_ROOT"
     --old-training-chemistry-root "$OLD_TRAINING_ROOT"
     --gp-list "$GP_LIST"
     --output-root "$ARTIFACTS")
-printf '%q ' "${COMMAND[@]}" >"$RUN_ROOT/command.txt"
-printf '\n' >>"$RUN_ROOT/command.txt"
+COMMAND_TARGET="$(metadata_target command "$RUN_ROOT/command.txt")"
+printf '%q ' "${COMMAND[@]}" >"$COMMAND_TARGET"
+printf '\n' >>"$COMMAND_TARGET"
+FAILING_STAGE="metadata_environment"
+ENVIRONMENT_TARGET="$(metadata_target environment "$RUN_ROOT/environment.txt")"
+set +e
 {
     printf 'hostname=%s\n' "$(hostname)"
     printf 'pbs_job_id=%s\n' "$PBS_JOBID"
@@ -157,20 +284,96 @@ printf '\n' >>"$RUN_ROOT/command.txt"
     printf 'expected_materializer_commit=%s\n' "$PINNED_COMMIT"
     printf 'execution_head_commit=%s\n' "$EXECUTION_HEAD_COMMIT"
     printf 'materializer_blob_hash=%s\n' "$CURRENT_BLOB"
-    printf 'python=%s\n' "$PYTHON"
-    "$PYTHON" --version 2>&1
+    printf 'configured_python=%s\n' "$PYTHON"
+    printf 'resolved_python=%s\n' "$PYTHON_RESOLVED"
+    printf 'python_runtime_library_directory=%s\n' "$PYTHON_RUNTIME_LIB"
+    printf 'libpython=%s\n' "$LIBPYTHON"
+    printf 'effective_ld_library_path=%s\n' "$LD_LIBRARY_PATH"
+    printf 'python_version=%s\n' "$PYTHON_VERSION"
+    printf 'rdkit_version=%s\n' "$RDKIT_VERSION"
     env | LC_ALL=C sort
-} >"$RUN_ROOT/environment.txt"
+} >"$ENVIRONMENT_TARGET"
+metadata_rc=$?
+set -e
+if [[ "$metadata_rc" -ne 0 ]]; then
+    exit "$metadata_rc"
+fi
 
 FAILING_STAGE="scientific_execution"
+TIME_REPORT_TMP="$(mktemp "${RUN_ROOT}/.time_verbose.XXXXXX.tmp")"
+SCI_EXIT_PATH="$(mktemp "${RUN_ROOT}/.scientific_exit.XXXXXX.tmp")"
+rm -f "$SCI_EXIT_PATH"
+CHILD_EXIT_WRITE_TARGET="$SCI_EXIT_PATH"
+if [[ "${ATOMNET_TEST_CHILD_EXIT_MODE:-}" == "unwritable" ]]; then
+    CHILD_EXIT_WRITE_TARGET="$RUN_ROOT"
+fi
 set +e
-"$TIME_BIN" -v -o "$RUN_ROOT/time_verbose.txt" "${COMMAND[@]}"
-SCIENTIFIC_EXIT_CODE=$?
+"$TIME_BIN" -v -o "$TIME_REPORT_TMP" \
+    bash -c '
+        exit_path=$1
+        exit_mode=$2
+        shift 2
+        "$@"
+        rc=$?
+        if [[ "$exit_mode" != "missing" ]]; then
+            exit_value=$rc
+            [[ "$exit_mode" != "malformed" ]] || exit_value=invalid
+            exit_temporary="${exit_path}.${BASHPID}.tmp"
+            if ! printf "%s\n" "$exit_value" >"$exit_temporary" ||
+                ! mv -fT "$exit_temporary" "$exit_path"; then
+                rm -f "$exit_temporary"
+                exit 76
+            fi
+        fi
+        exit "$rc"
+    ' bash "$CHILD_EXIT_WRITE_TARGET" "${ATOMNET_TEST_CHILD_EXIT_MODE:-}" \
+    "${COMMAND[@]}"
+TIME_WRAPPER_EXIT_CODE=$?
 set -e
-printf '%s\n' "$SCIENTIFIC_EXIT_CODE" >"$RUN_ROOT/exit_code.txt"
+
+if [[ -f "$SCI_EXIT_PATH" ]]; then
+    SCIENTIFIC_EXIT_CODE="$(<"$SCI_EXIT_PATH")"
+fi
+if [[ ! "$SCIENTIFIC_EXIT_CODE" =~ ^([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]]; then
+    SCIENTIFIC_EXIT_CODE=""
+    FAILING_STAGE="scientific_exit_capture"
+    exit_code="$TIME_WRAPPER_EXIT_CODE"
+    [[ "$exit_code" -ne 0 ]] || exit_code=76
+    exit "$exit_code"
+fi
+
+if [[ ! -s "$TIME_REPORT_TMP" ]]; then
+    FAILING_STAGE="time_verbose_generation"
+    exit_code="$SCIENTIFIC_EXIT_CODE"
+    [[ "$exit_code" -ne 0 ]] || exit_code="$TIME_WRAPPER_EXIT_CODE"
+    [[ "$exit_code" -ne 0 ]] || exit_code=76
+    exit "$exit_code"
+fi
+if [[ "$TIME_WRAPPER_EXIT_CODE" -ne "$SCIENTIFIC_EXIT_CODE" ]]; then
+    FAILING_STAGE="time_wrapper"
+    exit_code="$SCIENTIFIC_EXIT_CODE"
+    [[ "$exit_code" -ne 0 ]] || exit_code="$TIME_WRAPPER_EXIT_CODE"
+    exit "$exit_code"
+fi
+FAILING_STAGE="time_verbose_publication"
+if [[ "${ATOMNET_TEST_TIME_REPORT_PUBLICATION_FAILURE:-0}" == 1 ]]; then
+    exit_code="$SCIENTIFIC_EXIT_CODE"
+    [[ "$exit_code" -ne 0 ]] || exit_code=74
+    exit "$exit_code"
+fi
+if ! mv -f "$TIME_REPORT_TMP" "$RUN_ROOT/time_verbose.txt"; then
+    exit_code="$SCIENTIFIC_EXIT_CODE"
+    [[ "$exit_code" -ne 0 ]] || exit_code=74
+    exit "$exit_code"
+fi
+TIME_REPORT_TMP=""
+rm -f "$SCI_EXIT_PATH"
+SCI_EXIT_PATH=""
+FAILING_STAGE="metadata_exit_code"
+EXIT_CODE_TARGET="$(metadata_target exit_code "$RUN_ROOT/exit_code.txt")"
+printf '%s\n' "$SCIENTIFIC_EXIT_CODE" >"$EXIT_CODE_TARGET"
 if [[ "$SCIENTIFIC_EXIT_CODE" -ne 0 ]]; then
-    write_status FAIL
-    trap - EXIT
+    FAILING_STAGE="scientific_execution"
     exit "$SCIENTIFIC_EXIT_CODE"
 fi
 
@@ -235,13 +438,10 @@ PY
 validation_rc=$?
 set -e
 if [[ "$validation_rc" -ne 0 ]]; then
-    write_status FAIL
-    trap - EXIT
     exit "$validation_rc"
 fi
 
 COMPLETION_VALIDATED=true
 FAILING_STAGE=""
-write_status PASS
-trap - EXIT
+write_status PASS 0
 exit 0

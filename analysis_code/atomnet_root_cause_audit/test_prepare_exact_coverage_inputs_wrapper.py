@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 PBS_NAME = "prepare_exact_coverage_inputs.pbs"
 SUBMIT_NAME = "submit_prepare_exact_coverage_inputs.sh"
 MATERIALIZER_NAME = "prepare_exact_coverage_inputs.py"
+TEST_NAME = "test_prepare_exact_coverage_inputs_wrapper.py"
 FIXED_TIME = "20260728T120000Z"
 
 
@@ -33,7 +34,7 @@ class WrapperTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.task = self.repo / "analysis_code" / "atomnet_root_cause_audit"
         self.task.mkdir(parents=True)
-        for name in (PBS_NAME, SUBMIT_NAME, MATERIALIZER_NAME):
+        for name in (PBS_NAME, SUBMIT_NAME, MATERIALIZER_NAME, TEST_NAME):
             shutil.copy2(HERE / name, self.task / name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
@@ -45,6 +46,13 @@ class WrapperTests(unittest.TestCase):
             (self.inputs / name).mkdir()
         (self.inputs / "gps.txt").write_text("synthetic\n", encoding="utf-8")
         self.qsub_log = self.root / "qsub.log"
+        self.python_log = self.root / "python.log"
+        self.science_log = self.root / "science.log"
+        self.runtime_lib = self.root / "runtime-lib"
+        self.runtime_lib.mkdir()
+        (self.runtime_lib / "libpython3.10.so.1.0").symlink_to(
+            "/sw-eb/software/Python/3.10.8-GCCcore-12.2.0/lib/libpython3.10.so.1.0"
+        )
         self._make_fakes()
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "test@example.invalid"], check=True)
@@ -72,8 +80,16 @@ class WrapperTests(unittest.TestCase):
             [[ "$1" == -v && "$2" == -o ]] || exit 90
             report="$3"
             shift 3
-            printf 'synthetic time report\\n' >"$report"
+            if [[ "${FAKE_TIME_MODE:-}" == prelaunch_failure ]]; then
+                exit 90
+            fi
             "$@"
+            scientific_rc=$?
+            if [[ "${FAKE_TIME_MODE:-}" == postscience_report_failure ]]; then
+                exit 74
+            fi
+            printf 'synthetic time report\\n' >"$report" || exit 75
+            exit "$scientific_rc"
             """,
         )
         executable(
@@ -90,7 +106,16 @@ class WrapperTests(unittest.TestCase):
             self.bin / "python",
             r"""#!/usr/bin/env python3
 import hashlib, json, os, pathlib, subprocess, sys
+with open(os.environ["FAKE_PYTHON_LOG"], "a", encoding="utf-8") as log:
+    log.write(repr(sys.argv[1:]) + "\n")
+if sys.argv[1:2] == ["-c"]:
+    if os.environ.get("FAKE_PYTHON_START_RC"):
+        raise SystemExit(int(os.environ["FAKE_PYTHON_START_RC"]))
+    print(os.environ.get("FAKE_PYTHON_VERSION", "3.10.8"))
+    print(os.environ.get("FAKE_RDKIT_VERSION", "2026.03.4"))
+    raise SystemExit(0)
 if len(sys.argv) > 1 and pathlib.Path(sys.argv[1]).name == "prepare_exact_coverage_inputs.py":
+    pathlib.Path(os.environ["FAKE_SCIENCE_LOG"]).write_text("started\n", encoding="utf-8")
     rc = int(os.environ.get("FAKE_SCI_RC", "0"))
     if rc:
         raise SystemExit(rc)
@@ -151,10 +176,13 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                 "ATOMNET_OLD_TRAINING_CHEMISTRY_ROOT": str(self.inputs / "old"),
                 "ATOMNET_GP_LIST": str(self.inputs / "gps.txt"),
                 "ATOMNET_PRODUCTION_PYTHON": str(self.bin / "python"),
+                "ATOMNET_TEST_PYTHON_RUNTIME_LIB": str(self.runtime_lib),
                 "ATOMNET_TIME_BIN": str(self.bin / "time"),
                 "ATOMNET_SCHEDULER_LOG_ROOT": str(self.log_root),
                 "ATOMNET_QSUB": str(self.bin / "qsub"),
                 "FAKE_QSUB_LOG": str(self.qsub_log),
+                "FAKE_PYTHON_LOG": str(self.python_log),
+                "FAKE_SCIENCE_LOG": str(self.science_log),
                 "ATOMNET_TEST_EXPECTED_MATERIALIZER_COMMIT": self.reviewed_commit,
             }
         )
@@ -218,14 +246,42 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         (self.task / PBS_NAME).write_text("# dirty\n", encoding="utf-8")
         result = self.run_submit()
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(self.qsub_log.exists())
-        subprocess.run(["git", "-C", str(self.repo), "restore", str(self.task / PBS_NAME)], check=True)
-        subprocess.run(
-            ["git", "-C", str(self.repo), "rm", "--cached", "-q", str(self.task / SUBMIT_NAME)],
-            check=True,
-        )
+
+    def test_dirty_wrapper_test_rejects_submission_before_qsub(self) -> None:
+        with (self.task / TEST_NAME).open("a", encoding="utf-8") as handle:
+            handle.write("# dirty\n")
         result = self.run_submit()
         self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.qsub_log.exists())
+
+    def test_dirty_wrapper_test_rejects_render_only_before_qsub(self) -> None:
+        with (self.task / TEST_NAME).open("a", encoding="utf-8") as handle:
+            handle.write("# dirty\n")
+        result = self.run_submit("--render-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.qsub_log.exists())
+
+    def test_untracked_wrapper_rejects_render_only_before_qsub(self) -> None:
+        subprocess.run(
+            ["git", "-C", str(self.repo), "rm", "--cached", "-q",
+             str(self.task / SUBMIT_NAME)],
+            check=True,
+        )
+        result = self.run_submit("--render-only")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.qsub_log.exists())
+
+    def test_unknown_expected_commit_rejects_submission_before_qsub(self) -> None:
+        result = self.run_submit(ATOMNET_TEST_EXPECTED_MATERIALIZER_COMMIT="0" * 40)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.qsub_log.exists())
+
+    def test_unknown_expected_commit_rejects_render_only_before_qsub(self) -> None:
+        result = self.run_submit(
+            "--render-only", ATOMNET_TEST_EXPECTED_MATERIALIZER_COMMIT="0" * 40
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.qsub_log.exists())
 
     def test_qsub_failure_status_is_preserved(self) -> None:
         result = self.run_submit(FAKE_QSUB_RC="37", FAKE_QSUB_STDERR="rejected")
@@ -237,13 +293,230 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.output.exists())
 
+    def test_missing_libpython_fails_before_run_root(self) -> None:
+        (self.runtime_lib / "libpython3.10.so.1.0").unlink()
+        result = self.run_pbs()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.python_log.exists())
+
+    def test_wrong_or_unreadable_libpython_fails_before_run_root(self) -> None:
+        libpython = self.runtime_lib / "libpython3.10.so.1.0"
+        for mode in ("wrong_type", "unreadable"):
+            with self.subTest(mode=mode):
+                if libpython.exists():
+                    if libpython.is_dir():
+                        libpython.rmdir()
+                    else:
+                        libpython.unlink()
+                if mode == "wrong_type":
+                    libpython.mkdir()
+                else:
+                    libpython.write_bytes(b"synthetic\n")
+                    libpython.chmod(0)
+                result = self.run_pbs()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
+                if libpython.exists() and not libpython.is_dir():
+                    libpython.chmod(0o600)
+
+    def test_python_cannot_start_and_no_python_metadata_precedes_bootstrap(self) -> None:
+        result = self.run_pbs(FAKE_PYTHON_START_RC="71")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+        calls = self.python_log.read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("'-c'", calls[0])
+
+    def test_runtime_preflight_failure_has_no_run_or_scientific_start(self) -> None:
+        result = self.run_pbs(FAKE_PYTHON_START_RC="71")
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.science_log.exists())
+
+    def test_wrong_python_version_fails_before_run_root(self) -> None:
+        result = self.run_pbs(FAKE_PYTHON_VERSION="3.10.9")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_wrong_rdkit_version_fails_before_run_root(self) -> None:
+        result = self.run_pbs(FAKE_RDKIT_VERSION="2026.03.5")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_successful_preflight_exports_runtime_library_path(self) -> None:
+        inherited = str(self.root / "inherited-lib")
+        result = self.run_pbs(LD_LIBRARY_PATH=inherited)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        environment = (self.run_root / "environment.txt").read_text()
+        expected = f"{self.runtime_lib}:{inherited}"
+        self.assertIn(f"effective_ld_library_path={expected}\n", environment)
+        self.assertIn(f"LD_LIBRARY_PATH={expected}\n", environment)
+
+    def test_dirty_wrapper_test_rejects_pbs_before_run_root(self) -> None:
+        with (self.task / TEST_NAME).open("a", encoding="utf-8") as handle:
+            handle.write("# dirty\n")
+        result = self.run_pbs()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
     def test_scientific_failure_is_preserved(self) -> None:
-        result = self.run_pbs(FAKE_SCI_RC="23")
-        self.assertEqual(result.returncode, 23, result.stderr)
+        result = self.run_pbs(FAKE_SCI_RC="17")
+        self.assertEqual(result.returncode, 17, result.stderr)
         status = json.loads((self.run_root / "wrapper_status.json").read_text())
         self.assertEqual(status["status"], "FAIL")
-        self.assertEqual(status["scientific_exit_code"], 23)
+        self.assertEqual(status["wrapper_exit_code"], 17)
+        self.assertEqual(status["scientific_exit_code"], 17)
         self.assertFalse((self.run_root / "artifacts").exists())
+        self.assertEqual(list(self.run_root.glob(".wrapper_status.*.tmp")), [])
+
+    def assert_metadata_write_failure(
+        self, stage: str, expected_stage: str, science_started: bool
+    ) -> None:
+        result = self.run_pbs(ATOMNET_TEST_FAIL_METADATA_WRITE=stage)
+        self.assertNotEqual(result.returncode, 0)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["status"], "FAIL")
+        self.assertEqual(status["failing_stage"], expected_stage)
+        self.assertEqual(status["wrapper_exit_code"], result.returncode)
+        if not science_started:
+            self.assertIsNone(status["scientific_exit_code"])
+        self.assertEqual(self.science_log.exists(), science_started)
+        self.assertEqual(list(self.run_root.glob(".wrapper_status.*.tmp")), [])
+
+    def test_source_commit_write_failure(self) -> None:
+        self.assert_metadata_write_failure(
+            "source_commit", "metadata_source_commit", False
+        )
+
+    def test_source_hashes_write_failure(self) -> None:
+        self.assert_metadata_write_failure(
+            "source_hashes", "metadata_source_hashes", False
+        )
+
+    def test_command_write_failure(self) -> None:
+        self.assert_metadata_write_failure("command", "metadata_command", False)
+
+    def test_environment_write_failure(self) -> None:
+        self.assert_metadata_write_failure(
+            "environment", "metadata_environment", False
+        )
+
+    def test_time_fails_before_launching_science(self) -> None:
+        result = self.run_pbs(FAKE_TIME_MODE="prelaunch_failure")
+        self.assertEqual(result.returncode, 90)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["status"], "FAIL")
+        self.assertEqual(status["wrapper_exit_code"], 90)
+        self.assertIsNone(status["scientific_exit_code"])
+        self.assertEqual(status["time_wrapper_exit_code"], 90)
+        self.assertEqual(status["failing_stage"], "scientific_exit_capture")
+        self.assertFalse(self.science_log.exists())
+        self.assert_no_time_temporaries()
+
+    def assert_no_time_temporaries(self) -> None:
+        self.assertEqual(list(self.run_root.glob(".time_verbose.*.tmp")), [])
+        self.assertEqual(list(self.run_root.glob(".scientific_exit.*.tmp")), [])
+
+    def test_science_zero_postscience_time_report_failure(self) -> None:
+        result = self.run_pbs(FAKE_TIME_MODE="postscience_report_failure")
+        self.assertEqual(result.returncode, 74)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["wrapper_exit_code"], 74)
+        self.assertEqual(status["scientific_exit_code"], 0)
+        self.assertEqual(status["time_wrapper_exit_code"], 74)
+        self.assertEqual(status["failing_stage"], "time_verbose_generation")
+        self.assertTrue(self.science_log.exists())
+        self.assert_no_time_temporaries()
+
+    def test_science_seventeen_time_reporting_succeeds(self) -> None:
+        result = self.run_pbs(FAKE_SCI_RC="17")
+        self.assertEqual(result.returncode, 17)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["wrapper_exit_code"], 17)
+        self.assertEqual(status["scientific_exit_code"], 17)
+        self.assertEqual(status["time_wrapper_exit_code"], 17)
+        self.assertTrue((self.run_root / "time_verbose.txt").is_file())
+        self.assert_no_time_temporaries()
+
+    def test_science_seventeen_and_time_report_failure(self) -> None:
+        result = self.run_pbs(
+            FAKE_SCI_RC="17", FAKE_TIME_MODE="postscience_report_failure"
+        )
+        self.assertEqual(result.returncode, 17)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["wrapper_exit_code"], 17)
+        self.assertEqual(status["scientific_exit_code"], 17)
+        self.assertEqual(status["time_wrapper_exit_code"], 74)
+        self.assertEqual(status["failing_stage"], "time_verbose_generation")
+        self.assert_no_time_temporaries()
+
+    def test_time_report_atomic_publication_failure_after_science(self) -> None:
+        result = self.run_pbs(ATOMNET_TEST_TIME_REPORT_PUBLICATION_FAILURE="1")
+        self.assertEqual(result.returncode, 74)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["scientific_exit_code"], 0)
+        self.assertEqual(status["time_wrapper_exit_code"], 0)
+        self.assertEqual(status["failing_stage"], "time_verbose_publication")
+        self.assertFalse((self.run_root / "time_verbose.txt").exists())
+        self.assert_no_time_temporaries()
+
+    def test_missing_malformed_or_unwritable_child_exit_fails_closed(self) -> None:
+        for index, mode in enumerate(("missing", "malformed", "unwritable")):
+            with self.subTest(mode=mode):
+                job = f"child-exit-{index}.server"
+                result = self.run_pbs(
+                    PBS_JOBID=job, ATOMNET_TEST_CHILD_EXIT_MODE=mode
+                )
+                self.assertNotEqual(result.returncode, 0)
+                root = self.output / f"exact_coverage_inputs_{FIXED_TIME}_{job}"
+                status = json.loads((root / "wrapper_status.json").read_text())
+                self.assertIsNone(status["scientific_exit_code"])
+                self.assertEqual(status["failing_stage"], "scientific_exit_capture")
+                self.assertNotEqual(status["wrapper_exit_code"], 0)
+                self.assertEqual(list(root.glob(".time_verbose.*.tmp")), [])
+                self.assertEqual(list(root.glob(".scientific_exit.*.tmp")), [])
+
+    def test_exit_code_write_failure(self) -> None:
+        result = self.run_pbs(ATOMNET_TEST_FAIL_METADATA_WRITE="exit_code")
+        self.assertNotEqual(result.returncode, 0)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["status"], "FAIL")
+        self.assertEqual(status["failing_stage"], "metadata_exit_code")
+        self.assertEqual(status["wrapper_exit_code"], result.returncode)
+        self.assertEqual(status["scientific_exit_code"], 0)
+        self.assertTrue(self.science_log.exists())
+        self.assertEqual(list(self.run_root.glob(".wrapper_status.*.tmp")), [])
+
+    def test_partial_pass_serialization_uses_fresh_fail_temporary(self) -> None:
+        result = self.run_pbs(ATOMNET_TEST_STATUS_SERIALIZATION_FAILURE="PASS")
+        self.assertEqual(result.returncode, 73)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["status"], "FAIL")
+        self.assertEqual(status["wrapper_exit_code"], 73)
+        paths = (self.root / "status-temp-paths.log").read_text().splitlines()
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(len(set(paths)), 2)
+        self.assertEqual(list(self.run_root.glob(".wrapper_status.*.tmp")), [])
+
+    def test_pass_atomic_rename_failure_uses_fresh_fail_temporary(self) -> None:
+        result = self.run_pbs(ATOMNET_TEST_STATUS_RENAME_FAILURE="PASS")
+        self.assertEqual(result.returncode, 74)
+        status = json.loads((self.run_root / "wrapper_status.json").read_text())
+        self.assertEqual(status["status"], "FAIL")
+        self.assertEqual(status["wrapper_exit_code"], 74)
+        paths = (self.root / "status-temp-paths.log").read_text().splitlines()
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(len(set(paths)), 2)
+        self.assertEqual(list(self.run_root.glob(".wrapper_status.*.tmp")), [])
+
+    def test_fail_serialization_preserves_original_exit(self) -> None:
+        result = self.run_pbs(
+            FAKE_SCI_RC="17", ATOMNET_TEST_STATUS_SERIALIZATION_FAILURE="FAIL"
+        )
+        self.assertEqual(result.returncode, 17)
+        self.assertFalse((self.run_root / "wrapper_status.json").exists())
+        self.assertEqual(list(self.run_root.glob(".wrapper_status.*.tmp")), [])
 
     def test_missing_malformed_count_and_hash_fail_validation(self) -> None:
         for index, mode in enumerate(("missing", "malformed", "count", "hash")):
@@ -255,12 +528,15 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
                 status = json.loads((root / "wrapper_status.json").read_text())
                 self.assertEqual(status["status"], "FAIL")
                 self.assertEqual(status["failing_stage"], "completion_validation")
+                self.assertNotEqual(status["wrapper_exit_code"], 0)
+                self.assertEqual(status["scientific_exit_code"], 0)
 
     def test_successful_completion_produces_pass_status(self) -> None:
         result = self.run_pbs()
         self.assertEqual(result.returncode, 0, result.stderr)
         status = json.loads((self.run_root / "wrapper_status.json").read_text())
         self.assertEqual(status["status"], "PASS")
+        self.assertEqual(status["wrapper_exit_code"], 0)
         self.assertTrue(status["completion_validated"])
         self.assertEqual(status["scientific_exit_code"], 0)
         self.assertEqual(status["expected_materializer_commit"], self.reviewed_commit)
@@ -269,6 +545,15 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
             check=True, text=True, stdout=subprocess.PIPE,
         ).stdout.strip()
         self.assertEqual(status["materializer_blob_hash"], expected_blob)
+        source_metadata = json.loads((self.run_root / "source_hashes.json").read_text())
+        expected_rels = {
+            f"analysis_code/atomnet_root_cause_audit/{name}"
+            for name in (MATERIALIZER_NAME, PBS_NAME, SUBMIT_NAME, TEST_NAME)
+        }
+        self.assertEqual(set(source_metadata["sources"]), expected_rels)
+        for details in source_metadata["sources"].values():
+            self.assertRegex(details["git_blob"], r"^[0-9a-f]{40}$")
+            self.assertRegex(details["sha256"], r"^[0-9a-f]{64}$")
 
     def test_committed_materializer_change_after_review_is_rejected(self) -> None:
         with (self.task / MATERIALIZER_NAME).open("a", encoding="utf-8") as handle:
@@ -322,6 +607,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         self.assertIn("/rds/general/ephemeral/user/mm3222/ephemeral/AtomNet", pbs)
         self.assertIn("selected50_accepted_chemistry_evidence_final_20260727T174523Z", pbs)
         self.assertIn("atomnet_audit_py3108_rdkit2026_3_4/bin/python", pbs)
+        self.assertIn("/sw-eb/software/Python/3.10.8-GCCcore-12.2.0/lib", pbs)
         self.assertIn("pbs_scheduler_logs/exact_coverage_input_materialization", submit)
 
 
