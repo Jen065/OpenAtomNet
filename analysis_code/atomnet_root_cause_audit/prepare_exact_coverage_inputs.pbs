@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+#PBS -l select=1:ncpus=2:mem=16gb
+#PBS -l walltime=01:00:00
+
+set -u
+set -o pipefail
+
+readonly REL_DIR="analysis_code/atomnet_root_cause_audit"
+readonly MATERIALIZER_REL="${REL_DIR}/prepare_exact_coverage_inputs.py"
+readonly PBS_REL="${REL_DIR}/prepare_exact_coverage_inputs.pbs"
+readonly SUBMIT_REL="${REL_DIR}/submit_prepare_exact_coverage_inputs.sh"
+readonly EXPECTED_MATERIALIZER_COMMIT="89244879765064af3a1372d71f9b3d35b5df1184"
+
+die_early() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 2
+}
+
+# These guards and all source-integrity checks deliberately precede every write.
+[[ -n "${PBS_JOBID:-}" ]] || die_early "PBS_JOBID is required"
+[[ -n "${PBS_O_WORKDIR:-}" ]] || die_early "PBS_O_WORKDIR is required"
+REPO_ROOT="$(git -C "$PBS_O_WORKDIR" rev-parse --show-toplevel 2>/dev/null)" ||
+    die_early "PBS_O_WORKDIR is not in a Git worktree"
+[[ "$REPO_ROOT" == "$PBS_O_WORKDIR" ]] ||
+    die_early "PBS_O_WORKDIR must be the repository root"
+PINNED_COMMIT="$EXPECTED_MATERIALIZER_COMMIT"
+if [[ -n "${ATOMNET_TEST_EXPECTED_MATERIALIZER_COMMIT:-}" ]]; then
+    [[ -n "${ATOMNET_WRAPPER_TEST_ROOT:-}" ]] ||
+        die_early "test commit override requires ATOMNET_WRAPPER_TEST_ROOT"
+    TEST_ROOT_EARLY="$(realpath -m "$ATOMNET_WRAPPER_TEST_ROOT")"
+    [[ "$(realpath -m "$REPO_ROOT")" == "$TEST_ROOT_EARLY/"* ]] ||
+        die_early "test repository escapes ATOMNET_WRAPPER_TEST_ROOT"
+    PINNED_COMMIT="$ATOMNET_TEST_EXPECTED_MATERIALIZER_COMMIT"
+fi
+git -C "$REPO_ROOT" cat-file -e "${PINNED_COMMIT}^{commit}" 2>/dev/null ||
+    die_early "expected materializer commit does not resolve: $PINNED_COMMIT"
+git -C "$REPO_ROOT" cat-file -e "${PINNED_COMMIT}:${MATERIALIZER_REL}" 2>/dev/null ||
+    die_early "materializer is absent from expected commit: $PINNED_COMMIT"
+for rel in "$MATERIALIZER_REL" "$PBS_REL" "$SUBMIT_REL"; do
+    git -C "$REPO_ROOT" ls-files --error-unmatch "$rel" >/dev/null 2>&1 ||
+        die_early "required source is not committed: $rel"
+done
+git -C "$REPO_ROOT" diff --quiet HEAD -- "$MATERIALIZER_REL" "$PBS_REL" "$SUBMIT_REL" ||
+    die_early "required source differs from HEAD"
+git -C "$REPO_ROOT" diff --cached --quiet HEAD -- "$MATERIALIZER_REL" "$PBS_REL" "$SUBMIT_REL" ||
+    die_early "required source has staged changes"
+EXPECTED_BLOB="$(git -C "$REPO_ROOT" rev-parse "${PINNED_COMMIT}:${MATERIALIZER_REL}")" ||
+    die_early "cannot resolve expected materializer blob"
+CURRENT_BLOB="$(git -C "$REPO_ROOT" hash-object "$REPO_ROOT/$MATERIALIZER_REL")" ||
+    die_early "cannot hash current materializer as a Git blob"
+[[ "$CURRENT_BLOB" == "$EXPECTED_BLOB" ]] ||
+    die_early "current materializer differs from expected commit $PINNED_COMMIT"
+EXECUTION_HEAD_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify HEAD)" ||
+    die_early "cannot resolve source commit"
+MATERIALIZER="${REPO_ROOT}/${MATERIALIZER_REL}"
+PBS_WRAPPER="${REPO_ROOT}/${PBS_REL}"
+SUBMIT_WRAPPER="${REPO_ROOT}/${SUBMIT_REL}"
+MATERIALIZER_HASH="$(sha256sum "$MATERIALIZER" | awk '{print $1}')" ||
+    die_early "cannot hash materializer"
+PBS_HASH="$(sha256sum "$PBS_WRAPPER" | awk '{print $1}')" ||
+    die_early "cannot hash PBS wrapper"
+SUBMIT_HASH="$(sha256sum "$SUBMIT_WRAPPER" | awk '{print $1}')" ||
+    die_early "cannot hash submission wrapper"
+
+OUTPUT_PARENT="${ATOMNET_OUTPUT_PARENT:-/rds/general/ephemeral/user/mm3222/ephemeral/AtomNet}"
+SELECTED50_ROOT="${ATOMNET_SELECTED50_EVIDENCE_ROOT:-${OUTPUT_PARENT}/selected50_accepted_chemistry_evidence_final_20260727T174523Z}"
+OLD_TRAINING_ROOT="${ATOMNET_OLD_TRAINING_CHEMISTRY_ROOT:-${OUTPUT_PARENT}/old_training_chemistry_20260728T133001Z_3475446.pbs-7/artifacts}"
+GP_LIST="${ATOMNET_GP_LIST:-${OUTPUT_PARENT}/eval_bundles/selected50_atomnet_aligned_memmap_20260607/selected50_gp_list.txt}"
+PYTHON="${ATOMNET_PRODUCTION_PYTHON:-/rds/general/user/mm3222/home/.venvs/atomnet_audit_py3108_rdkit2026_3_4/bin/python}"
+TIME_BIN="${ATOMNET_TIME_BIN:-/usr/bin/time}"
+
+if [[ -n "${ATOMNET_WRAPPER_TEST_ROOT:-}" ]]; then
+    TEST_ROOT="$(realpath -m "$ATOMNET_WRAPPER_TEST_ROOT")"
+    for path in "$OUTPUT_PARENT" "$SELECTED50_ROOT" "$OLD_TRAINING_ROOT" "$GP_LIST" "$PYTHON" "$TIME_BIN"; do
+        resolved="$(realpath -m "$path")"
+        [[ "$resolved" == "$TEST_ROOT" || "$resolved" == "$TEST_ROOT/"* ]] ||
+            die_early "test path escapes ATOMNET_WRAPPER_TEST_ROOT: $path"
+    done
+elif [[ -n "${ATOMNET_OUTPUT_PARENT:-}${ATOMNET_SELECTED50_EVIDENCE_ROOT:-}${ATOMNET_OLD_TRAINING_CHEMISTRY_ROOT:-}${ATOMNET_GP_LIST:-}${ATOMNET_PRODUCTION_PYTHON:-}${ATOMNET_TIME_BIN:-}" ]]; then
+    die_early "path overrides require ATOMNET_WRAPPER_TEST_ROOT"
+fi
+
+SAFE_JOBID="$(printf '%s' "$PBS_JOBID" | sed 's/[^A-Za-z0-9._-]/_/g')"
+[[ -n "$SAFE_JOBID" ]] || die_early "sanitized PBS_JOBID is empty"
+UTC_TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_ROOT="${OUTPUT_PARENT}/exact_coverage_inputs_${UTC_TIMESTAMP}_${SAFE_JOBID}"
+ARTIFACTS="${RUN_ROOT}/artifacts"
+[[ ! -e "$RUN_ROOT" ]] || die_early "run root already exists: $RUN_ROOT"
+
+mkdir -p -m 0750 "$RUN_ROOT" || die_early "cannot create run root"
+STATUS_WRITTEN=0
+SCIENTIFIC_EXIT_CODE=-1
+FAILING_STAGE="metadata"
+COMPLETION_VALIDATED=false
+
+write_status() {
+    local status="$1"
+    "$PYTHON" - "$RUN_ROOT/wrapper_status.json" "$status" "$COMPLETION_VALIDATED" \
+        "$SCIENTIFIC_EXIT_CODE" "$FAILING_STAGE" "$(hostname)" "$PBS_JOBID" \
+        "$RUN_ROOT" "$PINNED_COMMIT" "$EXECUTION_HEAD_COMMIT" "$CURRENT_BLOB" \
+        "$PBS_HASH" "$SUBMIT_HASH" <<'PY'
+import json, os, sys, tempfile
+target = sys.argv[1]
+value = {
+    "status": sys.argv[2],
+    "completion_validated": sys.argv[3] == "true",
+    "scientific_exit_code": int(sys.argv[4]),
+    "failing_stage": sys.argv[5],
+    "hostname": sys.argv[6],
+    "pbs_job_id": sys.argv[7],
+    "run_root": sys.argv[8],
+    "expected_materializer_commit": sys.argv[9],
+    "execution_head_commit": sys.argv[10],
+    "materializer_blob_hash": sys.argv[11],
+    "pbs_wrapper_sha256": sys.argv[12],
+    "submission_wrapper_sha256": sys.argv[13],
+}
+fd, temporary = tempfile.mkstemp(prefix=".wrapper_status.", dir=os.path.dirname(target))
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    json.dump(value, handle, sort_keys=True, indent=2)
+    handle.write("\n")
+os.replace(temporary, target)
+PY
+    STATUS_WRITTEN=1
+}
+trap 'rc=$?; if [[ $STATUS_WRITTEN -eq 0 ]]; then FAILING_STAGE="${FAILING_STAGE:-wrapper}"; write_status FAIL 2>/dev/null || true; fi; exit $rc' EXIT
+
+printf '%s\n' "$EXECUTION_HEAD_COMMIT" >"$RUN_ROOT/source_commit.txt"
+"$PYTHON" - "$RUN_ROOT/source_hashes.json" "$PINNED_COMMIT" \
+    "$EXECUTION_HEAD_COMMIT" "$CURRENT_BLOB" "$MATERIALIZER_HASH" "$PBS_HASH" \
+    "$SUBMIT_HASH" <<'PY'
+import json, sys
+value = {
+    "expected_materializer_commit": sys.argv[2],
+    "execution_head_commit": sys.argv[3],
+    "materializer_blob_hash": sys.argv[4],
+    "materializer_sha256": sys.argv[5],
+    "pbs_wrapper_sha256": sys.argv[6],
+    "submission_wrapper_sha256": sys.argv[7],
+}
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(value, handle, sort_keys=True, indent=2)
+    handle.write("\n")
+PY
+
+COMMAND=("$PYTHON" "$MATERIALIZER"
+    --selected50-evidence-root "$SELECTED50_ROOT"
+    --old-training-chemistry-root "$OLD_TRAINING_ROOT"
+    --gp-list "$GP_LIST"
+    --output-root "$ARTIFACTS")
+printf '%q ' "${COMMAND[@]}" >"$RUN_ROOT/command.txt"
+printf '\n' >>"$RUN_ROOT/command.txt"
+{
+    printf 'hostname=%s\n' "$(hostname)"
+    printf 'pbs_job_id=%s\n' "$PBS_JOBID"
+    printf 'pbs_o_workdir=%s\n' "$PBS_O_WORKDIR"
+    printf 'expected_materializer_commit=%s\n' "$PINNED_COMMIT"
+    printf 'execution_head_commit=%s\n' "$EXECUTION_HEAD_COMMIT"
+    printf 'materializer_blob_hash=%s\n' "$CURRENT_BLOB"
+    printf 'python=%s\n' "$PYTHON"
+    "$PYTHON" --version 2>&1
+    env | LC_ALL=C sort
+} >"$RUN_ROOT/environment.txt"
+
+FAILING_STAGE="scientific_execution"
+set +e
+"$TIME_BIN" -v -o "$RUN_ROOT/time_verbose.txt" "${COMMAND[@]}"
+SCIENTIFIC_EXIT_CODE=$?
+set -e
+printf '%s\n' "$SCIENTIFIC_EXIT_CODE" >"$RUN_ROOT/exit_code.txt"
+if [[ "$SCIENTIFIC_EXIT_CODE" -ne 0 ]]; then
+    write_status FAIL
+    trap - EXIT
+    exit "$SCIENTIFIC_EXIT_CODE"
+fi
+
+FAILING_STAGE="completion_validation"
+set +e
+"$PYTHON" - "$ARTIFACTS" <<'PY'
+import hashlib, json, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+if not root.is_dir():
+    raise SystemExit("artifacts directory is absent")
+summary_path = root / "materialization_summary.json"
+try:
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    raise SystemExit(f"invalid materialization summary: {exc}")
+expected = {
+    "status": "PASS",
+    "original_positive_rows": 2700,
+    "eligible_positive_rows": 2691,
+    "excluded_positive_rows": 9,
+    "unique_eligible_queries": 2691,
+    "frozen_gp_count": 50,
+    "old_active_reference_count": 19415,
+}
+for key, value in expected.items():
+    if summary.get(key) != value:
+        raise SystemExit(f"summary mismatch for {key}: {summary.get(key)!r} != {value!r}")
+if summary.get("benchmark_subset_counts") != {"queries": 100, "references": 10000}:
+    raise SystemExit("benchmark subset counts mismatch")
+line_counts = {
+    "selected50_active_queries.tsv": 2692,
+    "old_active_references.tsv": 19416,
+    "selected50_active_query_provenance.tsv": 2692,
+    "selected50_active_query_exclusions.tsv": 10,
+    "benchmark_query_100.tsv": 101,
+    "benchmark_reference_10000.tsv": 10001,
+}
+required = set(line_counts) | {
+    "selected50_active_gp_summary.tsv", "input_hashes.json", "resolved_config.json",
+    "environment.json", "output_hashes.json", "materialization_summary.json",
+}
+missing = sorted(name for name in required if not (root / name).is_file())
+if missing:
+    raise SystemExit(f"required output files absent: {missing}")
+for name, count in line_counts.items():
+    with (root / name).open("rb") as handle:
+        observed = sum(1 for _ in handle)
+    if observed != count:
+        raise SystemExit(f"line count mismatch for {name}: {observed} != {count}")
+hashes = summary.get("output_sha256")
+if not isinstance(hashes, dict) or not hashes:
+    raise SystemExit("summary output_sha256 is absent or invalid")
+for name, expected_hash in hashes.items():
+    path = root / name
+    if pathlib.Path(name).name != name or not path.is_file():
+        raise SystemExit(f"invalid or absent hashed output: {name!r}")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != expected_hash:
+        raise SystemExit(f"output hash mismatch for {name}")
+PY
+validation_rc=$?
+set -e
+if [[ "$validation_rc" -ne 0 ]]; then
+    write_status FAIL
+    trap - EXIT
+    exit "$validation_rc"
+fi
+
+COMPLETION_VALIDATED=true
+FAILING_STAGE=""
+write_status PASS
+trap - EXIT
+exit 0
