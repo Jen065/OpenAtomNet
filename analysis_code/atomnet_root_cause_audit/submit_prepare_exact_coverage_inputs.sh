@@ -7,7 +7,7 @@ readonly MATERIALIZER_REL="${REL_DIR}/prepare_exact_coverage_inputs.py"
 readonly SUBMIT_REL="${REL_DIR}/submit_prepare_exact_coverage_inputs.sh"
 readonly TEST_REL="${REL_DIR}/test_prepare_exact_coverage_inputs_wrapper.py"
 readonly DEFAULT_LOG_ROOT="/rds/general/ephemeral/user/mm3222/ephemeral/AtomNet/pbs_scheduler_logs/exact_coverage_input_materialization"
-readonly EXPECTED_MATERIALIZER_COMMIT="89244879765064af3a1372d71f9b3d35b5df1184"
+readonly EXPECTED_MATERIALIZER_COMMIT="6e853bf91f7fdcad4cf2d85663ec06557c4fac9b"
 
 usage() {
     printf 'Usage: %s [--render-only]\n' "$0"

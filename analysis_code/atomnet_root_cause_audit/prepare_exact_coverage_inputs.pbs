@@ -9,7 +9,7 @@ readonly MATERIALIZER_REL="${REL_DIR}/prepare_exact_coverage_inputs.py"
 readonly PBS_REL="${REL_DIR}/prepare_exact_coverage_inputs.pbs"
 readonly SUBMIT_REL="${REL_DIR}/submit_prepare_exact_coverage_inputs.sh"
 readonly TEST_REL="${REL_DIR}/test_prepare_exact_coverage_inputs_wrapper.py"
-readonly EXPECTED_MATERIALIZER_COMMIT="89244879765064af3a1372d71f9b3d35b5df1184"
+readonly EXPECTED_MATERIALIZER_COMMIT="6e853bf91f7fdcad4cf2d85663ec06557c4fac9b"
 readonly PRODUCTION_PYTHON="/rds/general/user/mm3222/home/.venvs/atomnet_audit_py3108_rdkit2026_3_4/bin/python"
 readonly PRODUCTION_PYTHON_RUNTIME_LIB="/sw-eb/software/Python/3.10.8-GCCcore-12.2.0/lib"
 

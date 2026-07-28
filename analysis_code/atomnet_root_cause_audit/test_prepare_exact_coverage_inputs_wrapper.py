@@ -20,6 +20,9 @@ SUBMIT_NAME = "submit_prepare_exact_coverage_inputs.sh"
 MATERIALIZER_NAME = "prepare_exact_coverage_inputs.py"
 TEST_NAME = "test_prepare_exact_coverage_inputs_wrapper.py"
 FIXED_TIME = "20260728T120000Z"
+REVIEWED_MATERIALIZER_COMMIT = "6e853bf91f7fdcad4cf2d85663ec06557c4fac9b"
+REVIEWED_MATERIALIZER_BLOB = "55479810b4b254d8f8ae4414862c6e940eedc711"
+OLD_REVIEWED_MATERIALIZER_COMMIT = "89244879765064af3a1372d71f9b3d35b5df1184"
 
 
 def executable(path: Path, body: str) -> None:
@@ -28,6 +31,37 @@ def executable(path: Path, body: str) -> None:
 
 
 class WrapperTests(unittest.TestCase):
+    def test_production_pin_is_new_reviewed_materializer(self) -> None:
+        pbs = (HERE / PBS_NAME).read_text(encoding="utf-8")
+        submit = (HERE / SUBMIT_NAME).read_text(encoding="utf-8")
+        expected_assignment = (
+            f'EXPECTED_MATERIALIZER_COMMIT="{REVIEWED_MATERIALIZER_COMMIT}"'
+        )
+        for wrapper in (pbs, submit):
+            self.assertIn(expected_assignment, wrapper)
+            self.assertNotIn(OLD_REVIEWED_MATERIALIZER_COMMIT, wrapper)
+
+        repo = subprocess.run(
+            ["git", "-C", str(HERE), "rev-parse", "--show-toplevel"],
+            check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        materializer_rel = (
+            f"analysis_code/atomnet_root_cause_audit/{MATERIALIZER_NAME}"
+        )
+        committed_blob = subprocess.run(
+            [
+                "git", "-C", repo, "rev-parse",
+                f"{REVIEWED_MATERIALIZER_COMMIT}:{materializer_rel}",
+            ],
+            check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        current_blob = subprocess.run(
+            ["git", "-C", repo, "hash-object", str(HERE / MATERIALIZER_NAME)],
+            check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        self.assertEqual(committed_blob, REVIEWED_MATERIALIZER_BLOB)
+        self.assertEqual(current_blob, REVIEWED_MATERIALIZER_BLOB)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve()
@@ -280,6 +314,13 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         result = self.run_submit(
             "--render-only", ATOMNET_TEST_EXPECTED_MATERIALIZER_COMMIT="0" * 40
         )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.qsub_log.exists())
+
+    def test_render_only_materializer_divergence_rejects_before_qsub(self) -> None:
+        with (self.task / MATERIALIZER_NAME).open("a", encoding="utf-8") as handle:
+            handle.write("# dirty materializer\n")
+        result = self.run_submit("--render-only")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.qsub_log.exists())
 
@@ -540,6 +581,11 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
         self.assertTrue(status["completion_validated"])
         self.assertEqual(status["scientific_exit_code"], 0)
         self.assertEqual(status["expected_materializer_commit"], self.reviewed_commit)
+        execution_head = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+            check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        self.assertEqual(status["execution_head_commit"], execution_head)
         expected_blob = subprocess.run(
             ["git", "-C", str(self.repo), "rev-parse", f"{self.reviewed_commit}:analysis_code/atomnet_root_cause_audit/{MATERIALIZER_NAME}"],
             check=True, text=True, stdout=subprocess.PIPE,
